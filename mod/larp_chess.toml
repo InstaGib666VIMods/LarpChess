@@ -1,0 +1,28 @@
+# LarpChess settings. Read when the game starts; delete a line to get the built-in value.
+[mod]
+# How often (percent) a pedestrian with no reason to refuse accepts a game.
+accept_percent = 60
+# How far away (metres) a pedestrian can be asked.
+reach_m = 4.5
+# true: the pedestrian you ask becomes a friend for the encounter, so being aimed at (LT) doesn't
+# scare or anger it. false: the pedestrian is left as the game made it.
+friendly = true
+# The clock: minutes for the whole game, plus seconds gained on every move.
+minutes = 10
+increment_s = 1
+# The board on screen: which side ("right", "left" or "center"), how wide (percent of the
+# screen's width, 20 to 45; the clocks sit just above and below it) and how far from the screen's
+# edge (in thousandths of the screen's width: 20 = 2 %).
+board_side = "right"
+board_width = 36
+board_margin = 20
+# true: the pedestrian's moves come from Maia, which plays like people of its strength do (1100 to
+# 1900 Elo, each pedestrian its own). It runs beside the game (LarpChess\maia\lc0.exe) for the
+# length of a game. false, or Maia not installed: the small built-in opponent plays.
+maia = true
+# true: writes what the mod sees to zrox.log (to find out why something doesn't work).
+debug = true
+
+[keys]
+# Keyboard key that proposes a game to the pedestrian you look at.
+propose_chess = "F11"

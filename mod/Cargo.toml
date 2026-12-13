@@ -1,0 +1,30 @@
+[package]
+name = "larp-chess"
+description = "LarpChess: challenge almost any pedestrian to a game of chess."
+version = "0.2.1"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+# A Z-ROX mod is its own workspace, always built for x86_64-pc-windows-msvc (see .cargo/config.toml).
+[workspace]
+
+[lib]
+name = "larp_chess"
+crate-type = ["cdylib"]
+
+[dependencies]
+zrox = { path = "../zrox/crates/zrox" }
+zrox-rt = { path = "../zrox/crates/zrox-rt" }
+larp-chess-core = { path = "../core" }
+
+[profile.dev]
+panic = "abort"
+
+[profile.release]
+panic = "abort"
+opt-level = "s"
+lto = true
+codegen-units = 1
+debug = false
+strip = true

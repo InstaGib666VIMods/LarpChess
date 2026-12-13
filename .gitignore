@@ -1,0 +1,8 @@
+target/
+dist/
+*.log
+*.pdb
+*.key
+*.pem
+game_scarlett_master.exe
+maia/

@@ -1,0 +1,16 @@
+[package]
+name = "larp-chess-core"
+description = "LarpChess without the game: chess rules, a small built-in opponent and the board picture."
+version = "0.2.0"
+edition = "2021"
+license = "GPL-3.0-or-later"
+publish = false
+
+[workspace]
+
+[dependencies]
+
+[dev-dependencies]
+png = "0.17"
+# The game's own way to find the system's functions, to test the engine with it.
+zrox-rt = { path = "../zrox/crates/zrox-rt" }
