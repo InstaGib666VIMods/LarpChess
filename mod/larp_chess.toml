@@ -37,6 +37,9 @@ stubborn_percent = 25
 # true: what a pedestrian says is shown as a subtitle (only seen with subtitles turned on in the
 # game's settings). false: it is shown in the hint box at the top left.
 subtitles = false
+# Experimental. true: your character takes its phone out for the game, as if playing on it, and
+# puts it away afterwards (the mod presses the game's own phone button for you).
+phone = false
 # true: a few pedestrians take a lost game badly enough to attack you. false: the worst they do is
 # walk off in a huff.
 sore_losers = true

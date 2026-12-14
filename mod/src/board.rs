@@ -8,14 +8,13 @@ use alloc::vec::Vec;
 
 use larp_chess_core::chess::{kind, BLACK, EMPTY};
 use larp_chess_core::game::{Match, PROMOTIONS};
+use larp_chess_core::layout::{self, CLOCK_GAP};
+pub use larp_chess_core::layout::{Layout, Side};
 use larp_chess_core::render::{self, Mark};
 use zrox::textures::{self, ImageRect, RuntimeTexture, TextureDict};
 use zrox::{Game, Result};
 
-/// The gap between the board and a clock, and between a clock's edge and its digits.
-const CLOCK_GAP: f32 = 10.0;
-/// Kept free above the far clock and below the near one, as a share of the screen's height.
-const VERTICAL_MARGIN: f32 = 0.025;
+/// Between a clock's edge and its digits.
 const CLOCK_PAD_X: f32 = 14.0;
 const CLOCK_PAD_Y: f32 = 10.0;
 const GLYPH_STEP: f32 = render::GLYPH_W as f32 + 4.0;
@@ -222,45 +221,14 @@ impl Assets {
     }
 }
 
-/// Where the board goes, in the game's UI pixels, and how large.
-#[derive(Clone, Copy)]
-pub struct Layout {
-    /// The board's top-left corner.
-    pub x: f32,
-    pub y: f32,
-    pub scale: f32,
-}
-
-/// Which side of the screen the board is on.
-#[derive(Clone, Copy, PartialEq, Eq)]
-pub enum Side {
-    Left,
-    Centre,
-    Right,
-}
-
-impl Layout {
-    /// The board on `side`, `width_percent` of the screen wide (less if the clocks above and
-    /// below wouldn't fit the height), `margin` thousandths of the screen's width from its edge,
-    /// centred top to bottom with its clocks. Call on the mod's own tick (it reads the game's UI
-    /// size).
-    pub fn placed(side: Side, width_percent: f32, margin: f32) -> Layout {
-        // SAFETY: on Z-ROX's home thread, inside the hook (a tick of the mod).
-        let (ui_w, ui_h) = unsafe { zrox_rt::ui::extent() }.unwrap_or(DEFAULT_UI);
-        let margin = ui_w * margin / 1000.0;
-        let vertical_margin = ui_h * VERTICAL_MARGIN;
-        let clock = render::PANEL_H as f32 + CLOCK_GAP;
-        let tall = render::BOARD as f32 + 2.0 * clock;
-        let scale = (ui_w * width_percent / 100.0 / render::BOARD as f32).min((ui_h - 2.0 * vertical_margin) / tall);
-        zrox::log!("larp_chess: UI {ui_w} x {ui_h}, board {width_percent} % wide (scale {scale:.2})");
-        let wide = render::BOARD as f32 * scale;
-        let x = match side {
-            Side::Left => margin,
-            Side::Centre => (ui_w - wide) / 2.0,
-            Side::Right => ui_w - margin - wide,
-        };
-        Layout { x, y: (ui_h - tall * scale) / 2.0 + clock * scale, scale }
-    }
+/// The board as the settings ask for it, in the game's screen as it is now. Call on the mod's own
+/// tick (it reads the game's UI size).
+pub fn placed(side: Side, width_percent: f32, margin: f32) -> Layout {
+    // SAFETY: on Z-ROX's home thread, inside the hook (a tick of the mod).
+    let (ui_w, ui_h) = unsafe { zrox_rt::ui::extent() }.unwrap_or(DEFAULT_UI);
+    let layout = Layout::placed(ui_w, ui_h, side, width_percent, margin);
+    zrox::log!("larp_chess: UI {ui_w} x {ui_h}, board {width_percent} % wide (scale {:.2})", layout.scale);
+    layout
 }
 
 #[derive(Clone, Copy, PartialEq)]
@@ -402,15 +370,6 @@ impl Screen {
 }
 
 const ID_PROMPT: u32 = 900;
-/// The game's interface is laid out for a screen this wide; its list of what the buttons do is
-/// at the bottom right. Measured on a picture of the game: the buttons' middles are this far
-/// from the left, the lines this far apart, and the first of the game's own lines this far down
-/// (as shares of the screen's width and height).
-const UI_WIDE: f32 = 3840.0;
-const LIST_BUTTON_X: f32 = 0.972;
-const LIST_FIRST_Y: f32 = 0.849;
-const LIST_STEP_Y: f32 = 0.048;
-
 /// The mod's line in the game's list of what the buttons do while a pedestrian is aimed at:
 /// "CHESS" and the D-pad's right arm, one line above the game's own.
 #[derive(Default)]
@@ -436,13 +395,8 @@ impl Prompt {
         let Some(dict) = assets.dict(Tex::Prompt) else { return };
         // SAFETY: on Z-ROX's home thread, inside the hook (a tick of the mod).
         let (ui_w, ui_h) = unsafe { zrox_rt::ui::extent() }.unwrap_or(DEFAULT_UI);
-        let scale = ui_w / UI_WIDE;
-        let rect = ImageRect {
-            x: ui_w * LIST_BUTTON_X - render::PROMPT_BUTTON_X * scale,
-            y: ui_h * (LIST_FIRST_Y - LIST_STEP_Y) - render::PROMPT_MIDDLE_Y * scale,
-            width: render::PROMPT_W as f32 * scale,
-            height: render::PROMPT_H as f32 * scale,
-        };
+        let (x, y, width, height) = layout::prompt(ui_w, ui_h);
+        let rect = ImageRect { x, y, width, height };
         if g.show_image(ID_PROMPT, dict, textures::hash(&Tex::Prompt.name()), rect).is_ok() {
             self.shown = true;
         }

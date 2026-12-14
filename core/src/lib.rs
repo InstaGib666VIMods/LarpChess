@@ -11,6 +11,7 @@ pub mod chess;
 #[cfg(windows)]
 pub mod engine;
 pub mod game;
+pub mod layout;
 pub mod nerve;
 pub mod render;
 pub mod uci;

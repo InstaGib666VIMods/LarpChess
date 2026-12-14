@@ -53,6 +53,13 @@ const STICK_FAR: f32 = 0.6;
 const TRIGGER_HELD: f32 = 0.25;
 
 static BLOCKING: AtomicBool = AtomicBool::new(false);
+/// Buttons the game is shown as held whatever the player does, and until when (ms,
+/// `sys::now_ms`): see [`press`].
+static PRESSED: AtomicU32 = AtomicU32::new(0);
+static PRESSED_UNTIL: AtomicU64 = AtomicU64::new(0);
+/// What the game takes the phone out on, and puts it away on.
+pub const PHONE_OUT: u32 = GI_UP;
+pub const PHONE_AWAY: u32 = GI_B;
 /// When the mod last asked for the block (ms, `sys::now_ms`): a mod that stopped running (the
 /// game paused its scripts, a loading screen) must not leave the controller blocked.
 static RENEWED: AtomicU64 = AtomicU64::new(0);
@@ -125,6 +132,9 @@ unsafe extern "system" fn gamepad_state(this: *const c_void, out: *mut PadState)
             let (menu, right_x, right_y) = ((*out).buttons & GI_MENU, (*out).right_x, (*out).right_y);
             out.write(PadState { buttons: menu, left_trigger: 0.0, right_trigger: 0.0, left_x: 0.0, left_y: 0.0, right_x, right_y });
         }
+        if zrox_rt::sys::now_ms() < PRESSED_UNTIL.load(Ordering::Relaxed) {
+            (*out).buttons |= PRESSED.load(Ordering::Relaxed);
+        }
     }
     ok
 }
@@ -136,6 +146,13 @@ pub fn block(on: bool) {
     if on {
         RENEWED.store(zrox_rt::sys::now_ms(), Ordering::Relaxed);
     }
+}
+
+/// Shows the game `buttons` ([`PHONE_OUT`], [`PHONE_AWAY`]) as held for the next `ms`, blocked
+/// controller or not: the mod pressing a button for the player.
+pub fn press(buttons: u32, ms: u64) {
+    PRESSED.store(buttons, Ordering::Relaxed);
+    PRESSED_UNTIL.store(zrox_rt::sys::now_ms() + ms, Ordering::Relaxed);
 }
 
 /// Whether the game's readings go through here.

@@ -30,6 +30,9 @@
 //!   happens. Default 25.
 //! * `subtitles`: `true` puts what a pedestrian says in the game's subtitles (seen only with the
 //!   game's subtitles on) rather than in the hint box. Default false.
+//! * `phone`: `true` and the player's character takes its phone out for the game, as if playing
+//!   on it (the mod presses the game's own phone button), and puts it away afterwards. An
+//!   experiment. Default false.
 //! * `sore_losers`: `false` and no pedestrian attacks the player for having lost. Default true.
 //! * `language`: `"en"` or `"fr"`, the language of the messages. Default English.
 //! * `debug`: `true` writes what the mod sees to `zrox.log`. Default false.
@@ -85,6 +88,10 @@ const HOLD_EVERY_MS: u64 = 15_000;
 const DRIFT_M: f32 = 1.5;
 /// Back this close to its spot, it turns to the player again.
 const BACK_M: f32 = 0.8;
+/// How long after it has turned to its opponent the player's character takes its phone out, and
+/// how long the mod holds a button it presses for the player.
+const PHONE_AFTER_MS: u64 = 500;
+const PRESS_MS: u64 = 250;
 /// How far from the player an opponent called back to it comes to stand (m).
 const STAND_BY_M: f32 = 1.6;
 /// The opponent is not calmed or sent back more often than this.
@@ -148,6 +155,8 @@ struct Config {
     stubborn_percent: u64,
     /// What a pedestrian says goes to the game's subtitles rather than to the hint box.
     subtitles: bool,
+    /// The player's character takes its phone out for the game.
+    phone: bool,
     /// Aiming at a pedestrian who can be asked shows how to ask: in the hint box, and as a line
     /// in the game's list of what the buttons do.
     hint: bool,
@@ -198,6 +207,10 @@ struct Play {
     ped_health: i32,
     my_health: i32,
     warned_unblocked: bool,
+    /// When the player's character is to take its phone out (`None`: not, or done), and whether
+    /// it has.
+    phone_at: Option<u64>,
+    phone_out: bool,
     /// The task that turned the player's character to its opponent when the game began.
     turn: Option<Task>,
 }
@@ -294,6 +307,7 @@ fn register(m: &mut Mod) {
         resigns: m.setting_bool("resigns").unwrap_or(true),
         stubborn_percent: m.setting_u64("stubborn_percent").unwrap_or(25).min(100),
         subtitles: m.setting_bool("subtitles").unwrap_or(false),
+        phone: m.setting_bool("phone").unwrap_or(false),
         hint: m.setting_bool("hint").unwrap_or(false),
         prompt: m.setting_bool("prompt").unwrap_or(true),
         weakest,
@@ -339,7 +353,7 @@ fn register(m: &mut Mod) {
             s.prompt.set(g, &s.assets, s.prompt_wanted);
             Ok(Flow::Continue)
         });
-        zrox::log!("larp_chess 0.5.1 started");
+        zrox::log!("larp_chess 0.5.2 started");
         Ok(())
     });
 }
@@ -733,7 +747,7 @@ fn answer(g: &Game<'_>, s: &mut State, handle: ScriptHandle, hurried: bool, seat
         engine,
         ped: handle,
         ped_address: address,
-        screen: board::Screen::new(board::Layout::placed(s.cfg.board_side, s.cfg.board_width, s.cfg.board_margin)),
+        screen: board::Screen::new(board::placed(s.cfg.board_side, s.cfg.board_width, s.cfg.board_margin)),
         hold_at: now + HOLD_EVERY_MS,
         spot: ped.position()?,
         hold,
@@ -753,6 +767,9 @@ fn answer(g: &Game<'_>, s: &mut State, handle: ScriptHandle, hurried: bool, seat
         ped_health: ped.health().unwrap_or(0),
         my_health: me.health().unwrap_or(0),
         warned_unblocked: false,
+        // Once it has turned to its opponent.
+        phone_at: s.cfg.phone.then_some(now + TURN_TO_OPPONENT_MS as u64 + PHONE_AFTER_MS),
+        phone_out: false,
         turn,
     });
     if let Err(e) = play.screen.show(g, &s.assets, &play.m) {
@@ -841,6 +858,11 @@ fn playing(g: &Game<'_>, s: &mut State, mut play: Box<Play>, now: u64, frame: &i
         }
     };
     gamepad::block(false);
+    if play.phone_out {
+        play.phone_out = false;
+        gamepad::press(gamepad::PHONE_AWAY, PRESS_MS);
+        zrox::log!("larp_chess: the player's character puts its phone away");
+    }
     // The character is the player's again.
     if let Some(turn) = play.turn.take() {
         turn.cancel(g);
@@ -922,6 +944,12 @@ fn step(g: &Game<'_>, s: &State, play: &mut Play, now: u64, frame: &input::Frame
 
     // The character stands still while the player plays: the controller is the board's.
     gamepad::block(true);
+    if play.phone_at.is_some_and(|at| now >= at) && frame.hooked {
+        play.phone_at = None;
+        play.phone_out = true;
+        gamepad::press(gamepad::PHONE_OUT, PRESS_MS);
+        zrox::log!("larp_chess: the player's character takes its phone out");
+    }
     if !frame.hooked && !play.warned_unblocked {
         play.warned_unblocked = true;
         notes::then(g, t().pad_free, notes::reading_ms(t().pad_free));

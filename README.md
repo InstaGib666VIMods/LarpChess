@@ -9,7 +9,7 @@ avoir en français.*
 
 ![The board during a game](apercu/partie.png)
 
-**Status: v0.5.1, experimental.** Tested with LARP v1.3.1 and game build 1.0.2.1. Keeping the
+**Status: v0.5.2, experimental.** Tested with LARP v1.3.1 and game build 1.0.2.1. Keeping the
 controller away from your character depends on that game build; with another one the mod falls
 back to simply reading the controller, and your character moves along with the cursor.
 
