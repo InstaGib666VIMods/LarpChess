@@ -53,8 +53,12 @@ unsafe fn ui_extent(mgr: usize) -> Option<(f32, f32)> {
     })
 }
 
-/// The game's UI resolution (3840 x 2160 on the Series X path): the size movie views are made
-/// at, and so the space a movie draws in. `None` before the game's UI is up.
+/// The game's UI resolution (3840 x 2160 on the Series X path): the size the full-screen movie
+/// views are made at, and so the space a full-screen movie draws in. `None` before the game's UI
+/// is up.
+///
+/// The largest view among the manager's scenes, not the first: the first is not always a
+/// full-screen one (a 1024 x 1024 view has been seen there after a change of character).
 ///
 /// # Safety
 /// Call only on Z-ROX's home thread inside the hook.
@@ -63,7 +67,25 @@ pub unsafe fn extent() -> Option<(f32, f32)> {
     if mgr == 0 {
         return None;
     }
-    ui_extent(mgr)
+    let count = rd::<u32>(mgr + ui_scene::MGR_SCENE_COUNT).min(256) as usize;
+    let array = rd::<usize>(mgr + ui_scene::MGR_SCENES);
+    if array == 0 {
+        return None;
+    }
+    let mut largest: Option<(f32, f32)> = None;
+    for i in 0..count {
+        let scene = rd::<usize>(array + i * 8);
+        let view = if scene == 0 { 0 } else { rd::<usize>(scene + ui_scene::VIEW) };
+        if view == 0 {
+            continue;
+        }
+        let (w, h) = (rd::<f32>(view + mv::EXTENT), rd::<f32>(view + mv::EXTENT + 4));
+        let ok = |v: f32| v.is_finite() && (1.0..=16384.0).contains(&v);
+        if ok(w) && ok(h) && largest.map_or(true, |(lw, lh)| w * h > lw * lh) {
+            largest = Some((w, h));
+        }
+    }
+    largest
 }
 
 /// The view request for movie `hash` at `width` x `height`, filled as the game fills its own.

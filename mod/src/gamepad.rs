@@ -56,8 +56,10 @@ static BLOCKING: AtomicBool = AtomicBool::new(false);
 /// When the mod last asked for the block (ms, `sys::now_ms`): a mod that stopped running (the
 /// game paused its scripts, a loading screen) must not leave the controller blocked.
 static RENEWED: AtomicU64 = AtomicU64::new(0);
-/// How long a block lasts without being asked for again.
-const BLOCK_HOLD_MS: u64 = 400;
+/// How long a block lasts without being asked for again. Well over the longest gap between two
+/// of the mod's ticks (half a second now and then): a shorter hold let the character jump, turn
+/// or take its phone out in the middle of a game.
+const BLOCK_HOLD_MS: u64 = 3000;
 static ORIGINAL: AtomicUsize = AtomicUsize::new(0);
 /// 0 not tried yet, 1 installed, 2 gave up.
 static STATE: AtomicUsize = AtomicUsize::new(0);

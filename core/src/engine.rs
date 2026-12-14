@@ -12,7 +12,7 @@ use core::ffi::c_void;
 use core::ptr::{null, null_mut};
 
 use crate::chess::{Move, Position};
-use crate::uci::{self, Choice, Search};
+use crate::uci::{self, Care, Choice, Search};
 
 /// Finds a function of the system by name (`CreateProcessW`…). The game's side and the tests
 /// each have their own way to.
@@ -367,6 +367,8 @@ pub struct Engine {
     notes: Vec<String>,
     /// What it said went wrong (`error …`), after which nothing more is expected of it.
     failed: Option<String>,
+    /// How carefully its moves are chosen from what it says ([`uci::Care`]).
+    care: Care,
 }
 
 impl Engine {
@@ -378,7 +380,7 @@ impl Engine {
         if !process.write("uci\nsetoption name VerboseMoveStats value true\nisready\n") {
             return Err(String::from("the engine doesn't listen"));
         }
-        Ok(Self { process, started: now, ready: false, asked: None, search: Search::new(), answered: false, notes: Vec::new(), failed: None })
+        Ok(Self { process, started: now, ready: false, asked: None, search: Search::new(), answered: false, notes: Vec::new(), failed: None, care: Care::FULL })
     }
 
     pub fn ready(&self) -> bool {
@@ -423,6 +425,12 @@ impl Engine {
         Ok(())
     }
 
+    /// How carefully the moves are chosen from now on: less than fully makes an opponent weaker
+    /// than the people the network learnt from.
+    pub fn set_care(&mut self, care: Care) {
+        self.care = care;
+    }
+
     /// The opponent's move in `position`, reached from the start by `moves`. `Ok(None)`: not
     /// yet, ask again on the next tick. `roll` draws among the likely moves ([`uci`]).
     pub fn choose(&mut self, moves: &[Move], position: &Position, now: u64, roll: u64) -> Result<Option<Choice>, String> {
@@ -432,7 +440,7 @@ impl Engine {
         }
         match self.asked {
             Some((count, _)) if count == moves.len() && self.answered => {
-                self.search.choose(position, roll).map(Some).ok_or_else(|| String::from("the engine named no legal move"))
+                self.search.choose(position, roll, self.care).map(Some).ok_or_else(|| String::from("the engine named no legal move"))
             }
             Some((_, at)) if !self.answered => {
                 // Still on the position it was asked about (this one, or one that no longer
@@ -528,6 +536,177 @@ mod tests {
         // Mostly the likeliest move, but not always: two games are not the same.
         assert!(firsts * 3 > moves.len() * 2 && firsts < moves.len(), "{firsts} of {}", moves.len());
         assert!(engine.notes().iter().any(|note| note.contains("maia-1500")));
+    }
+
+    /// One game between two ways of choosing from the same network, `white` and `black`. The
+    /// result for white: 2 a win, 1 a draw, 0 a loss. A game that goes on for ever is given to the
+    /// side with clearly more on the board.
+    fn game(engine: &mut Engine, white: Care, black: Care, clock: Instant, seed: &mut u64) -> u32 {
+        use crate::chess::{is_white, kind, Outcome, EMPTY};
+        let mut position = Position::start();
+        let mut moves = Vec::new();
+        let mut seen = vec![position.key()];
+        loop {
+            match position.outcome() {
+                Some(Outcome::Checkmate) => return if position.white_to_move { 0 } else { 2 },
+                Some(_) => return 1,
+                None => {}
+            }
+            let key = position.key();
+            if seen.iter().filter(|&&k| k == key).count() >= 3 {
+                return 1;
+            }
+            if moves.len() >= 300 {
+                let worth = [0i32, 1, 3, 3, 5, 9, 0];
+                let balance: i32 = position.board.iter().filter(|&&p| p != EMPTY).map(|&p| worth[kind(p) as usize] * if is_white(p) { 1 } else { -1 }).sum();
+                return if balance >= 3 { 2 } else if balance <= -3 { 0 } else { 1 };
+            }
+            *seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+            engine.set_care(if position.white_to_move { white } else { black });
+            let choice = loop {
+                if let Some(choice) = engine.choose(&moves, &position, clock.elapsed().as_millis() as u64, *seed >> 16).expect("the engine answers") {
+                    break choice;
+                }
+                std::thread::sleep(Duration::from_millis(1));
+            };
+            position = position.play(choice.m);
+            moves.push(choice.m);
+            seen.push(position.key());
+        }
+    }
+
+    /// Not a check but a measurement, run by hand (`cargo test --release giving_up -- --ignored
+    /// --nocapture`): had a side given up when it was so far behind on the board, with the game
+    /// seen as so bad, for so many turns in a row, how did the games it would have given up end?
+    /// `LARPCHESS_GAMES` games (default 100) of the network `LARPCHESS_NETWORK` (default 1100)
+    /// against itself playing carelessly.
+    #[test]
+    #[ignore]
+    fn how_the_games_end_that_giving_up_would_have_cut_short() {
+        use crate::chess::Outcome;
+        use crate::nerve::{ahead, Despair, Nerve};
+        let Some(folder) = folder() else { return };
+        let games: u32 = std::env::var("LARPCHESS_GAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+        let network = std::env::var("LARPCHESS_NETWORK").unwrap_or_else(|_| String::from("1100"));
+        let mut nerves = Vec::new();
+        for behind in [3, 5, 7, 9] {
+            for outlook in [-700, -800, -900, -950] {
+                for turns in [1u8, 2, 3, 4] {
+                    nerves.push(Nerve { behind, outlook, turns });
+                }
+            }
+        }
+        // For each nerve: games given up, of which lost anyway, drawn, won; moves spared.
+        let mut tally = vec![[0u32; 5]; nerves.len()];
+        let clock = Instant::now();
+        let mut engine = start(&folder, &format!("maia-{network}.pb.gz"), clock).expect("the engine starts");
+        let mut seed = 0x0123_4567_89AB_CDEFu64;
+        let mut plies_played = 0u32;
+        for n in 0..games {
+            let careless = Care::less(300 + 100 * (n % 6), 40 * (n % 4));
+            let (white, black) = if n % 2 == 0 { (careless, Care::FULL) } else { (Care::FULL, careless) };
+            let mut position = Position::start();
+            let mut moves: Vec<Move> = Vec::new();
+            let mut seen = vec![position.key()];
+            // For each nerve and side: its count, and the ply it gave up at.
+            let mut despair = vec![[Despair::new(); 2]; nerves.len()];
+            let mut gave_up: Vec<Option<(usize, usize)>> = vec![None; nerves.len()];
+            // The result for white: 2 a win, 1 a draw, 0 a loss.
+            let result = loop {
+                match position.outcome() {
+                    Some(Outcome::Checkmate) => break if position.white_to_move { 0 } else { 2 },
+                    Some(_) => break 1,
+                    None => {}
+                }
+                let key = position.key();
+                if seen.iter().filter(|&&k| k == key).count() >= 3 {
+                    break 1;
+                }
+                if moves.len() >= 300 {
+                    let balance = ahead(&position) * if position.white_to_move { 1 } else { -1 };
+                    break if balance >= 3 { 2 } else if balance <= -3 { 0 } else { 1 };
+                }
+                seed = seed.wrapping_mul(6364136223846793005).wrapping_add(1442695040888963407);
+                engine.set_care(if position.white_to_move { white } else { black });
+                let choice = loop {
+                    if let Some(choice) = engine.choose(&moves, &position, clock.elapsed().as_millis() as u64, seed >> 16).expect("the engine answers") {
+                        break choice;
+                    }
+                    std::thread::sleep(Duration::from_millis(1));
+                };
+                let side = position.white_to_move as usize;
+                for (i, nerve) in nerves.iter().enumerate() {
+                    if gave_up[i].is_none() && despair[i][side].look(&position, choice.outlook, *nerve) {
+                        gave_up[i] = Some((side, moves.len()));
+                    }
+                }
+                position = position.play(choice.m);
+                moves.push(choice.m);
+                seen.push(position.key());
+            };
+            plies_played += moves.len() as u32;
+            for (i, given) in gave_up.iter().enumerate() {
+                if let Some((side, ply)) = *given {
+                    let for_it = if side == 1 { result } else { 2 - result };
+                    tally[i][0] += 1;
+                    tally[i][1 + [0usize, 1, 2][for_it as usize]] += 1;
+                    tally[i][4] += (moves.len() - ply) as u32 / 2;
+                }
+            }
+        }
+        eprintln!("maia-{network}: {games} games, {} moves each on average", plies_played / games.max(1) / 2);
+        eprintln!("behind outlook turns | given up | lost anyway  drawn  won | moves spared each");
+        for (nerve, t) in nerves.iter().zip(&tally) {
+            eprintln!("{:>6} {:>7} {:>5} | {:>8} | {:>11} {:>6} {:>4} | {:>5}", nerve.behind, nerve.outlook, nerve.turns, t[0], t[1], t[2], t[3], t[4] / t[0].max(1));
+        }
+    }
+
+    /// Not a check but a measurement, run by hand (`cargo test --release -- --ignored
+    /// --nocapture`): how much weaker than the network played with all its care each careless way
+    /// of playing it is, from games between the two. `LARPCHESS_GAMES` games each (default 100),
+    /// for the `lapses:slips` pairs in `LARPCHESS_CARE` (default a spread of them).
+    #[test]
+    #[ignore]
+    fn how_much_weaker_carelessness_makes_the_weakest_network() {
+        let Some(folder) = folder() else { return };
+        let games: u32 = std::env::var("LARPCHESS_GAMES").ok().and_then(|v| v.parse().ok()).unwrap_or(100);
+        let pair = |text: &str| {
+            let (lapses, slips) = text.trim().split_once(':')?;
+            Some((lapses.parse::<u32>().ok()?, slips.parse::<u32>().ok()?))
+        };
+        let cares: Vec<(u32, u32)> = std::env::var("LARPCHESS_CARE")
+            .map(|v| v.split(',').filter_map(pair).collect())
+            .unwrap_or_else(|_| vec![(150, 0), (300, 0), (450, 0), (600, 0), (800, 0), (1000, 0), (970, 30), (940, 60), (900, 100)]);
+        let results: Vec<((u32, u32), u32)> = std::thread::scope(|scope| {
+            let runs: Vec<_> = cares
+                .iter()
+                .map(|&(lapses, slips)| {
+                    let folder = &folder;
+                    scope.spawn(move || {
+                        let clock = Instant::now();
+                        let mut engine = start(folder, "maia-1100.pb.gz", clock).expect("the engine starts");
+                        let less = Care::less(lapses, slips);
+                        let mut seed = 0x9E37_79B9_7F4A_7C15u64 ^ (lapses as u64 * 7919 + slips as u64 * 104_729);
+                        let mut points = 0;
+                        for n in 0..games {
+                            // The careless side plays white every other game.
+                            points += if n % 2 == 0 {
+                                game(&mut engine, less, Care::FULL, clock, &mut seed)
+                            } else {
+                                2 - game(&mut engine, Care::FULL, less, clock, &mut seed)
+                            };
+                        }
+                        ((lapses, slips), points)
+                    })
+                })
+                .collect();
+            runs.into_iter().map(|run| run.join().unwrap()).collect()
+        });
+        for ((lapses, slips), points) in results {
+            let score = (points as f64 / (2 * games) as f64).clamp(0.005, 0.995);
+            let gap = -400.0 * (1.0 / score - 1.0).log10();
+            eprintln!("lapses {lapses:>4}, slips {slips:>3}: {:.1} % of the points over {games} games, about {gap:+.0} Elo", score * 100.0);
+        }
     }
 
     /// As the mod finds them inside the game (`mod/src/maia.rs`).

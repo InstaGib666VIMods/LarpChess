@@ -4,6 +4,12 @@
 //! It is found in `LarpChess\maia` next to the loader (`mods\LarpChess.dll`): `lc0.exe` with its
 //! libraries, and one network per strength (`maia-1100.pb.gz` … `maia-1900.pb.gz`, named after
 //! the rating of the players each learnt from).
+//!
+//! There is no network under 1100. A weaker pedestrian is the 1100 network played with less care
+//! (`larp_chess_core::uci::Care`): how much less was measured, a thousand games a setting against
+//! that network played with all its care (the measurement is among the core's tests). The ratings
+//! under 1100 are therefore as good as that measure: steps of about a hundred points, counted
+//! down from a 1100 that is itself only what the network's makers say.
 
 use alloc::format;
 use alloc::string::String;
@@ -11,12 +17,29 @@ use alloc::vec::Vec;
 use core::ffi::c_void;
 
 use larp_chess_core::engine::Engine;
+use larp_chess_core::uci::Care;
 use zrox_rt::win32 as host;
 
-/// The weakest and the strongest network, and the step from one to the next.
-pub const LOWEST: u32 = 1100;
-pub const STRENGTHS: u32 = 9;
+/// The weakest and the strongest opponent, the step from one to the next, and the weakest
+/// network: under it, that network is played with less care.
+pub const WEAKEST: u32 = 600;
+pub const STRONGEST: u32 = 1900;
 pub const STEP: u32 = 100;
+const LOWEST_NETWORK: u32 = 1100;
+
+/// The care an opponent of `rating` takes: all of it from the weakest network up; under it, so
+/// many lapses and slips in a thousand moves, as measured (about 100, 200, 300, 400 and 500
+/// points under the network).
+fn care(rating: u32) -> Care {
+    match rating {
+        1100.. => Care::FULL,
+        1000..=1099 => Care::less(300, 0),
+        900..=999 => Care::less(550, 0),
+        800..=899 => Care::less(850, 0),
+        700..=799 => Care::less(900, 100),
+        _ => Care::less(800, 200),
+    }
+}
 
 const LOADER: &str = "LarpChess.dll";
 const INVALID_FILE_ATTRIBUTES: u32 = u32::MAX;
@@ -60,15 +83,18 @@ fn exists(path: &str) -> bool {
     }
 }
 
-/// Starts Maia at the strength `rating` (one of the networks' ratings).
+/// Starts Maia at the strength `rating` (a multiple of [`STEP`] from [`WEAKEST`] to
+/// [`STRONGEST`]).
 pub fn start(rating: u32, now: u64) -> Result<Engine, String> {
     let folder = folder()?;
     let program = format!("{folder}\\lc0.exe");
-    let weights = format!("{folder}\\maia-{rating}.pb.gz");
+    let weights = format!("{folder}\\maia-{}.pb.gz", rating.clamp(LOWEST_NETWORK, STRONGEST));
     for file in [&program, &weights] {
         if !exists(file) {
             return Err(format!("{file} is not there"));
         }
     }
-    Engine::start(resolve, &program, &weights, &folder, now)
+    let mut engine = Engine::start(resolve, &program, &weights, &folder, now)?;
+    engine.set_care(care(rating));
+    Ok(engine)
 }

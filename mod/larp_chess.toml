@@ -16,13 +16,31 @@ increment_s = 1
 board_side = "right"
 board_width = 36
 board_margin = 20
-# true: the pedestrian's moves come from Maia, which plays like people of its strength do (1100 to
-# 1900 Elo, each pedestrian its own). It runs beside the game (LarpChess\maia\lc0.exe) for the
-# length of a game. false, or Maia not installed: the small built-in opponent plays.
+# true: the pedestrian's moves come from Maia, which plays like people of its strength do (600 to
+# 1900 Elo, each pedestrian its own; under 1100 it is Maia 1100 made careless). It runs beside the
+# game (LarpChess\maia\lc0.exe) for the length of a game. false, or Maia not installed: the small
+# built-in opponent plays.
 maia = true
+# The weakest and the strongest pedestrian you can meet (Elo, in hundreds from 600 to 1900).
+weakest = 600
+strongest = 1900
+# true: while you aim at a pedestrian you can challenge, a line ("CHESS" and D-pad Right) is added
+# above the game's own list of buttons at the bottom right.
+prompt = true
+# true: the same is said in the game's hint box at the top left.
+hint = false
+# true: an opponent who is far behind and sees no way back resigns (strong ones sooner than weak
+# ones). false: every game is played to the end.
+resigns = true
+# How many pedestrians in a hundred never resign, whatever happens.
+stubborn_percent = 25
+# true: what a pedestrian says is shown as a subtitle (only seen with subtitles turned on in the
+# game's settings). false: it is shown in the hint box at the top left.
+subtitles = false
+# true: a few pedestrians take a lost game badly enough to attack you. false: the worst they do is
+# walk off in a huff.
+sore_losers = true
+# The language of the messages: "en" (English) or "fr" (French).
+language = "en"
 # true: writes what the mod sees to zrox.log (to find out why something doesn't work).
-debug = true
-
-[keys]
-# Keyboard key that proposes a game to the pedestrian you look at.
-propose_chess = "F11"
+debug = false

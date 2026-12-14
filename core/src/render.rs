@@ -4,6 +4,8 @@
 //! ...) and each clock digit is one small picture made once; the game lays them over one another
 //! at the right places. `compose` (tests only) does the same laying-over to check the result.
 
+use alloc::vec::Vec;
+
 use crate::chess::{is_white, kind, BISHOP, KING, KNIGHT, PAWN, QUEEN, ROOK};
 
 /// The side of one square, in pixels. Pieces and marks are pictures of this size.
@@ -18,6 +20,13 @@ pub const GLYPH_H: usize = 42;
 /// The plate behind a clock.
 pub const PANEL_W: usize = 196;
 pub const PANEL_H: usize = 62;
+
+/// The mod's line for the game's list of what the buttons do ([`prompt`]), and where in it the
+/// line's middle and the button's middle are.
+pub const PROMPT_W: usize = 240;
+pub const PROMPT_H: usize = 80;
+pub const PROMPT_MIDDLE_Y: f32 = 43.0;
+pub const PROMPT_BUTTON_X: f32 = 205.0;
 
 type Rgba = [u8; 4];
 
@@ -36,6 +45,7 @@ const PANEL: Rgba = [20, 20, 24, 215];
 const PANEL_ACTIVE: Rgba = [28, 92, 48, 235];
 const PANEL_EDGE: Rgba = [240, 240, 240, 255];
 const GLYPH: Rgba = [255, 255, 255, 255];
+const PLATE: Rgba = [226, 232, 240, 255];
 const CLEAR: Rgba = [0, 0, 0, 0];
 
 /// Each piece on a 16 x 16 grid, drawn four pixels to a cell.
@@ -348,12 +358,220 @@ pub fn glyph(character: u8, out: &mut [u8]) {
     }
 }
 
+/// The plate a choice is shown on (what a pawn becomes), [`SQUARE`] pixels a side: it hides what
+/// is on the board under it.
+pub fn plate(out: &mut [u8]) {
+    let mut c = Canvas::new(out, SQUARE, SQUARE, PLATE);
+    c.ring(0, SQUARE, SQUARE, 3, OUTLINE);
+}
+
 /// The plate behind a clock, [`PANEL_W`] x [`PANEL_H`]: green with a light edge for the side
 /// whose clock is running.
 pub fn panel(running: bool, out: &mut [u8]) {
     let mut c = Canvas::new(out, PANEL_W, PANEL_H, if running { PANEL_ACTIVE } else { PANEL });
     if running {
         c.ring(0, PANEL_W, PANEL_H, 3, PANEL_EDGE);
+    }
+}
+
+/// A line drawn with a round pen, or (`square`, upright or level only) with a flat one.
+#[derive(Clone, Copy)]
+struct Stroke {
+    a: (f32, f32),
+    b: (f32, f32),
+    square: bool,
+}
+
+impl Stroke {
+    /// Whether (`x`, `y`) is within `radius` of the line.
+    fn covers(&self, x: f32, y: f32, radius: f32) -> bool {
+        let (a, b) = (self.a, self.b);
+        if self.square {
+            return x >= a.0.min(b.0) - radius && x <= a.0.max(b.0) + radius && y >= a.1.min(b.1) - radius && y <= a.1.max(b.1) + radius;
+        }
+        let (dx, dy) = (b.0 - a.0, b.1 - a.1);
+        let length2 = dx * dx + dy * dy;
+        let along = if length2 > 0.0 { (((x - a.0) * dx + (y - a.1) * dy) / length2).clamp(0.0, 1.0) } else { 0.0 };
+        let (nx, ny) = (x - a.0 - along * dx, y - a.1 - along * dy);
+        nx * nx + ny * ny <= radius * radius
+    }
+}
+
+/// A sixteenth of a turn at a time, from "right" by way of "down": where a point of a circle is.
+const TURN: [(f32, f32); 16] = [
+    (1.0, 0.0),
+    (0.924, 0.383),
+    (0.707, 0.707),
+    (0.383, 0.924),
+    (0.0, 1.0),
+    (-0.383, 0.924),
+    (-0.707, 0.707),
+    (-0.924, 0.383),
+    (-1.0, 0.0),
+    (-0.924, -0.383),
+    (-0.707, -0.707),
+    (-0.383, -0.924),
+    (0.0, -1.0),
+    (0.383, -0.924),
+    (0.707, -0.707),
+    (0.924, -0.383),
+];
+
+/// Draws strokes one after the other.
+#[derive(Default)]
+struct Pen {
+    strokes: Vec<Stroke>,
+    at: Option<(f32, f32)>,
+}
+
+impl Pen {
+    fn lift(&mut self) {
+        self.at = None;
+    }
+
+    fn to(&mut self, x: f32, y: f32) {
+        if let Some(a) = self.at {
+            self.strokes.push(Stroke { a, b: (x, y), square: false });
+        }
+        self.at = Some((x, y));
+    }
+
+    /// Part of a circle, from one sixteenth of a turn to another (counted as in [`TURN`]; a
+    /// smaller `to` goes the other way round).
+    fn arc(&mut self, cx: f32, cy: f32, r: f32, from: i32, to: i32) {
+        let step = if to >= from { 1 } else { -1 };
+        let mut k = from;
+        loop {
+            let (c, s) = TURN[k.rem_euclid(16) as usize];
+            self.to(cx + r * c, cy + r * s);
+            if k == to {
+                break;
+            }
+            k += step;
+        }
+    }
+
+    /// An upright or level bar with flat ends.
+    fn bar(&mut self, ax: f32, ay: f32, bx: f32, by: f32) {
+        self.strokes.push(Stroke { a: (ax, ay), b: (bx, by), square: true });
+        self.at = None;
+    }
+}
+
+/// The letters of the line: narrow capitals. Along the middle of their strokes they are
+/// [`LETTER_W`] wide and [`LETTER_H`] tall, the strokes [`LETTER_PEN`] thick from that middle.
+const LETTER_W: f32 = 13.0;
+const LETTER_H: f32 = 35.0;
+const LETTER_PEN: f32 = 3.0;
+const LETTER_STEP: f32 = 24.0;
+const LETTER_EDGE: f32 = 2.5;
+
+/// Draws one letter with its top-left corner (along the middle of its strokes) at (`x`, `y`).
+/// `C`, `E`, `H`, `S`, and `e` for an E with an acute accent; anything else is a gap.
+fn letter(pen: &mut Pen, character: u8, x: f32, y: f32) {
+    let (w, h, r) = (LETTER_W, LETTER_H, LETTER_W / 2.0);
+    match character {
+        b'H' => {
+            pen.bar(x, y, x, y + h);
+            pen.bar(x + w, y, x + w, y + h);
+            pen.bar(x, y + h / 2.0, x + w, y + h / 2.0);
+        }
+        b'E' | b'e' => {
+            pen.bar(x, y, x, y + h);
+            pen.bar(x, y, x + w, y);
+            pen.bar(x, y + h, x + w, y + h);
+            pen.bar(x, y + h / 2.0, x + w - 2.0, y + h / 2.0);
+            if character == b'e' {
+                pen.to(x + 3.5, y - 10.0);
+                pen.to(x + 10.0, y - 14.5);
+                pen.lift();
+            }
+        }
+        b'C' => {
+            pen.bar(x + w, y + r + 1.0, x + w, y + r + 1.5);
+            pen.arc(x + r, y + r, r, 16, 8);
+            pen.arc(x + r, y + h - r, r, 8, 0);
+            pen.bar(x + w, y + h - r - 1.5, x + w, y + h - r - 1.0);
+        }
+        b'S' => {
+            pen.bar(x + w, y + r + 0.5, x + w, y + r + 1.0);
+            pen.arc(x + r, y + r, r, 16, 8);
+            pen.arc(x + r, y + h / 2.0 - r, r, 8, 4);
+            pen.arc(x + r, y + h / 2.0 + r, r, 12, 16);
+            pen.arc(x + r, y + h - r, r, 0, 8);
+            pen.bar(x, y + h - r - 1.0, x, y + h - r - 0.5);
+        }
+        _ => {}
+    }
+}
+
+/// The mod's own line for the game's list of what the buttons do, [`PROMPT_W`] x [`PROMPT_H`]:
+/// `word` in white capitals edged in black, its end towards the button, then a round button
+/// showing the D-pad with its right arm lit. Made to sit over the game's own lines and look like
+/// them. The letters there are: see [`letter`].
+pub fn prompt(word: &[u8], out: &mut [u8]) {
+    const WHITE: Rgba = [255, 255, 255, 255];
+    let (cx, cy) = (PROMPT_BUTTON_X, PROMPT_MIDDLE_Y);
+    let ring = 27.0;
+    let mut text = Pen::default();
+    // From the last letter back: the word ends a little before the button.
+    let mut x = cx - ring - 21.0 - LETTER_PEN - LETTER_W;
+    for &character in word.iter().rev() {
+        letter(&mut text, character, x, cy - LETTER_H / 2.0);
+        x -= LETTER_STEP;
+    }
+    let mut round = Pen::default();
+    round.arc(cx, cy, ring, 0, 16);
+    let mut cross = Pen::default();
+    cross.bar(cx - 13.0, cy, cx + 13.0, cy);
+    cross.bar(cx, cy - 13.0, cx, cy + 13.0);
+    let mut arm = Pen::default();
+    arm.bar(cx + 5.0, cy, cx + 13.0, cy);
+    let disc = alloc::vec![Stroke { a: (cx, cy), b: (cx, cy), square: false }];
+    // Laid one over the other, in this order.
+    let shapes: [(&[Stroke], f32, Rgba); 7] = [
+        (&text.strokes, LETTER_PEN + LETTER_EDGE, OUTLINE),
+        (&disc, ring, [16, 16, 20, 170]),
+        (&round.strokes, 1.8, WHITE),
+        (&cross.strokes, 6.0, OUTLINE),
+        (&cross.strokes, 4.5, [72, 76, 84, 255]),
+        (&arm.strokes, 4.5, WHITE),
+        (&text.strokes, LETTER_PEN, WHITE),
+    ];
+    assert!(out.len() >= PROMPT_W * PROMPT_H * 4, "the picture needs {} bytes", PROMPT_W * PROMPT_H * 4);
+    // Each pixel looked at in nine places, so that edges come out smooth.
+    const FINE: usize = 3;
+    for py in 0..PROMPT_H {
+        for px in 0..PROMPT_W {
+            // Colour times cover, and cover.
+            let mut sum = [0.0f32; 4];
+            for (strokes, radius, colour) in shapes {
+                // Nothing of this shape is near: most pixels of most shapes.
+                let (fx, fy) = (px as f32 + 0.5, py as f32 + 0.5);
+                if !strokes.iter().any(|s| s.covers(fx, fy, radius + 1.0)) {
+                    continue;
+                }
+                let mut hits = 0;
+                for sy in 0..FINE {
+                    for sx in 0..FINE {
+                        let x = px as f32 + (sx as f32 + 0.5) / FINE as f32;
+                        let y = py as f32 + (sy as f32 + 0.5) / FINE as f32;
+                        hits += strokes.iter().any(|s| s.covers(x, y, radius)) as usize;
+                    }
+                }
+                let cover = hits as f32 / (FINE * FINE) as f32 * colour[3] as f32 / 255.0;
+                for i in 0..3 {
+                    sum[i] = colour[i] as f32 * cover + sum[i] * (1.0 - cover);
+                }
+                sum[3] = cover + sum[3] * (1.0 - cover);
+            }
+            let i = (py * PROMPT_W + px) * 4;
+            let cover = sum[3];
+            for c in 0..3 {
+                out[i + c] = if cover > 0.0 { (sum[c] / cover + 0.5) as u8 } else { 0 };
+            }
+            out[i + 3] = (cover * 255.0 + 0.5) as u8;
+        }
     }
 }
 
@@ -501,5 +719,69 @@ mod tests {
         let marks = [(Mark::LastMove, 29), (Mark::LastMove, 53), (Mark::Check, 60), (Mark::Cursor, 60)];
         let (screen, w, h) = compose(&mated, false, &marks, ["08:02", "00:07"], false);
         save("game-black.png", &screen, w, h);
+    }
+
+    #[test]
+    fn the_prompt_has_white_letters_edged_in_black_and_a_button() {
+        for (name, word) in [("prompt-en.png", b"CHESS".as_slice()), ("prompt-fr.png", b"eCHECS".as_slice())] {
+            let mut px = vec![0u8; PROMPT_W * PROMPT_H * 4];
+            prompt(word, &mut px);
+            // Over a ground like the game's (sand, grass), as it will be seen.
+            let mut screen = vec![0u8; PROMPT_W * PROMPT_H * 4];
+            for (i, p) in screen.chunks_mut(4).enumerate() {
+                let shade = if (i % PROMPT_W) / 40 % 2 == 0 { [150, 120, 95, 255] } else { [70, 90, 50, 255] };
+                p.copy_from_slice(&shade);
+            }
+            lay(&mut screen, PROMPT_W, &px, PROMPT_W, PROMPT_H, 0, 0);
+            save(name, &screen, PROMPT_W, PROMPT_H);
+            // The last letter is an S: its left side at mid-height is clear, its middle is white.
+            let last_x = (PROMPT_BUTTON_X - 27.0 - 21.0 - LETTER_PEN - LETTER_W) as usize;
+            let mid = PROMPT_MIDDLE_Y as usize;
+            assert_eq!(at(&px, PROMPT_W, last_x + 6, mid), [255, 255, 255, 255], "{name}");
+            // The right arm of the D-pad is lit, the left one is not; the corners are clear.
+            let button = PROMPT_BUTTON_X as usize;
+            assert_eq!(at(&px, PROMPT_W, button + 10, mid), [255, 255, 255, 255]);
+            assert_ne!(at(&px, PROMPT_W, button - 10, mid), [255, 255, 255, 255]);
+            assert_eq!(at(&px, PROMPT_W, 0, 0)[3], 0);
+            assert_eq!(at(&px, PROMPT_W, PROMPT_W - 1, PROMPT_H - 1)[3], 0);
+            // Nothing is cut off at the edges.
+            for x in 0..PROMPT_W {
+                assert_eq!(at(&px, PROMPT_W, x, 0)[3], 0, "{name}: cut at the top, x {x}");
+                assert_eq!(at(&px, PROMPT_W, x, PROMPT_H - 1)[3], 0, "{name}: cut at the bottom, x {x}");
+            }
+            for y in 0..PROMPT_H {
+                assert_eq!(at(&px, PROMPT_W, 0, y)[3], 0, "{name}: cut on the left, y {y}");
+                assert_eq!(at(&px, PROMPT_W, PROMPT_W - 1, y)[3], 0, "{name}: cut on the right, y {y}");
+            }
+        }
+    }
+
+    #[test]
+    fn a_promotion_choice_hides_the_board_under_it() {
+        use crate::game::{Promoting, PROMOTIONS};
+        // White's a-pawn reaches a8: the four choices go down the a-file, over the pawn itself.
+        let p = Position::from_fen("1n2k3/P7/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        let asked = Promoting { from: 48, to: 56, choice: 1 };
+        let marks = [(Mark::Selected, 48), (Mark::Target, 56), (Mark::Capture, 57)];
+        let (mut screen, w, h) = compose(&p, true, &marks, ["09:41", "03:12"], true);
+        let top = PANEL_H + 10;
+        let mut sprite = vec![0u8; SQUARE * SQUARE * 4];
+        for (n, kind) in PROMOTIONS.iter().enumerate() {
+            let (x, y) = square_origin(asked.square(n), true);
+            plate(&mut sprite);
+            lay(&mut screen, w, &sprite, SQUARE, SQUARE, x, top + y);
+            piece(*kind, &mut sprite);
+            lay(&mut screen, w, &sprite, SQUARE, SQUARE, x, top + y);
+        }
+        let (x, y) = square_origin(asked.square(asked.choice), true);
+        mark(Mark::Cursor, &mut sprite);
+        lay(&mut screen, w, &sprite, SQUARE, SQUARE, x, top + y);
+        save("promotion.png", &screen, w, h);
+        // The pawn on a7 is under the second plate: none of its square shows through at the edge.
+        let (x, y) = square_origin(48, true);
+        assert_eq!(at(&screen, w, x + 10, top + y + 10), PLATE);
+        // A plate is all there: no see-through pixel.
+        plate(&mut sprite);
+        assert!(sprite.chunks(4).all(|px| px[3] == 255));
     }
 }

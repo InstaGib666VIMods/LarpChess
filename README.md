@@ -1,95 +1,121 @@
 # LarpChess
 
-Un mod pour [LARP](https://github.com/larpcity/larp) (GTA 6 sur PC) : propose une partie d'échecs à
-presque n'importe quel passant, et joue-la sur place pendant que le monde continue de vivre autour.
+A mod for [LARP](https://github.com/larpcity/larp) (GTA 6 on PC): challenge almost any pedestrian
+to a game of chess, and play it on the spot while the world goes on around you.
 
-*A mod for LARP (GTA 6 on PC): challenge almost any pedestrian to a game of chess, played on the
-spot while the world goes on around you. The in-game texts are in French for now; the code and its
-comments are in English.*
+*Un mod pour LARP (GTA 6 sur PC) : propose une partie d'échecs à presque n'importe quel passant.
+Les messages du jeu sont en anglais par défaut ; mets `language = "fr"` dans les réglages pour les
+avoir en français.*
 
-![L'échiquier pendant une partie](apercu/partie.png)
+![The board during a game](apercu/partie.png)
 
-**État : v0.2.1, expérimental.** Testé avec LARP v1.3.1 et la version 1.0.2.1 du jeu. La réservation
-de la manette dépend de cette version du jeu ; avec une autre, le mod se rabat sur une lecture
-simple de la manette et ton personnage bouge en même temps que le curseur.
+**Status: v0.5.1, experimental.** Tested with LARP v1.3.1 and game build 1.0.2.1. Keeping the
+controller away from your character depends on that game build; with another one the mod falls
+back to simply reading the controller, and your character moves along with the cursor.
 
-## Jouer
+## How to play
 
-1. Vise un passant avec **LT**, à quelques mètres.
-2. Appuie sur la **croix directionnelle droite** (ou **F11** au clavier) pour lui proposer une partie.
-3. Il accepte ou refuse. Il refuse toujours si tu es armé, recherché, ou s'il est pressé.
-4. S'il accepte, l'échiquier s'affiche à droite de l'écran, avec les deux pendules (10 min + 1 s).
+1. Aim at a pedestrian a few metres away with **LT**.
+2. Press **D-pad Right** to challenge them to a game. A "CHESS" line shows above the game's own
+   list of buttons at the bottom right while you can.
+3. They accept or turn you down. They always refuse if you are armed, if you have a Wanted Level,
+   or if they are in a hurry.
+4. If they accept, the board comes up on the right of the screen with both clocks (10 min + 1 s).
+   A pedestrian who was sitting is left seated, and so are you if you sat down before asking
+   (sit next to someone on a bench, then challenge them).
 
-| Manette | Effet |
-|---|---|
-| Croix ou stick gauche | déplacer le curseur |
-| A | prendre une pièce, puis la poser |
-| B | reposer la pièce |
-| Y, deux fois | abandonner |
+| Controller | Keyboard and mouse (LARP's Classic PC keys) | What it does |
+|---|---|---|
+| LT + D-pad Right | Right Mouse Button (or `Z`) + Right Arrow | challenge the pedestrian you aim at |
+| D-pad or Left Stick | Arrow keys or `W` `A` `S` `D` | move the cursor |
+| A | `Enter` or `Space` | pick up a piece, then place it |
+| B | `Ctrl` or `Backspace` | put the piece back |
+| Y, twice | `F` or `E`, twice | resign |
 
-La partie s'interrompt si toi ou ton adversaire êtes attaqués, ou s'il s'enfuit. Un pion qui arrive
-au bout devient toujours une dame pour l'instant.
+The mod has no keys of its own: on the keyboard it follows whatever you bound to those controller
+buttons in LARP (`F10` → Controls). The keyboard has not been tried in game yet.
 
-## L'adversaire
+When a pawn reaches the last rank, choose what it becomes with the D-pad (queen, knight, rook or
+bishop), then confirm with A; B takes the move back.
 
-Avec [Maia](https://github.com/CSSLab/maia-chess), le passant joue comme un humain d'un niveau
-donné, de 1100 à 1900 Elo ; chaque passant a le sien. Maia tourne dans
-[Lc0](https://github.com/LeelaChessZero/lc0), que le mod lance à côté du jeu le temps d'une partie.
+The game is called off if you or your opponent are attacked, if you draw a weapon, or if your
+opponent runs away.
 
-Sans Maia, un petit adversaire intégré joue à sa place. Il est nettement moins bon.
+Pedestrians do not all take the result the same way. Most are good sports; some gloat when they
+win, some walk off in a huff when they lose, and a few sore losers go for you. Set
+`sore_losers = false` in the settings if you would rather not be attacked.
 
-## Installer
+An opponent who is far behind and sees no way back resigns, as people do: strong players once
+they are a rook down, weak ones only a queen down and after a few more moves. One pedestrian in
+four never resigns (`stubborn_percent`); `resigns = false` has every game played to the end.
 
-Il faut [Rust](https://rustup.rs) et les outils de compilation de Visual Studio (MSVC).
+What a pedestrian says is shown in the hint box at the top left. Set `subtitles = true` to have it
+as a subtitle instead (the game only shows subtitles if they are turned on in its settings).
+
+## The opponent
+
+With [Maia](https://github.com/CSSLab/maia-chess) the pedestrian plays the way people of a given
+strength do, from 600 to 1900 Elo; each pedestrian has its own. Maia itself starts at 1100: a
+weaker pedestrian is Maia 1100 made careless, so that it plays the rarer, worse moves people play
+more often. Those lower ratings are estimates (steps of about 100 points, measured over a thousand
+games each against Maia 1100). The `weakest` and `strongest` settings narrow the range. Maia runs in
+[Lc0](https://github.com/LeelaChessZero/lc0), which the mod starts beside the game for the length
+of a game.
+
+Without Maia a small built-in opponent plays instead. It is clearly weaker.
+
+## Installing
+
+You need [Rust](https://rustup.rs) and the Visual Studio build tools (MSVC).
 
 ```powershell
 .\installer.ps1 -Larp "C:\Games\larp"
 ```
 
-Le script compile le mod et son chargeur, puis les copie dans le dossier `mods` de LARP. Il refuse
-de tourner tant que le jeu est ouvert. Pour tout enlever : `.\installer.ps1 -Desinstaller`.
+The script builds the mod and its loader, then copies them into LARP's `mods` folder. It refuses to
+run while the game is open. To remove everything: `.\installer.ps1 -Uninstall`.
 
-### Ajouter Maia (facultatif)
+### Adding Maia (optional)
 
-Lc0 et les réseaux Maia ne sont pas dans ce dépôt. Avant de lancer l'installateur, crée un dossier
-`maia` à la racine et mets-y :
+Lc0 and the Maia networks are not in this repository. Before running the installer, create a `maia`
+folder at the root and put in it:
 
-- depuis l'archive `lc0-v0.32.1-windows-cpu-dnnl.zip` des
-  [versions de Lc0](https://github.com/LeelaChessZero/lc0/releases) : `lc0.exe`, `dnnl.dll`,
-  `mimalloc-override.dll` et `mimalloc-redirect.dll` ;
-- depuis la [version 1.0 de Maia](https://github.com/CSSLab/maia-chess/releases/tag/v1.0) : les neuf
-  fichiers `maia-1100.pb.gz` à `maia-1900.pb.gz`.
+- from the `lc0-v0.32.1-windows-cpu-dnnl.zip` archive of the
+  [Lc0 releases](https://github.com/LeelaChessZero/lc0/releases): `lc0.exe`, `dnnl.dll`,
+  `mimalloc-override.dll` and `mimalloc-redirect.dll`;
+- from [Maia v1.0](https://github.com/CSSLab/maia-chess/releases/tag/v1.0): the nine files
+  `maia-1100.pb.gz` to `maia-1900.pb.gz`.
 
-L'installateur les copie alors avec le mod.
+The installer then copies them along with the mod.
 
-## Réglages
+## Settings
 
-Tout se règle dans `mods\LarpChess\mods\larp_chess.toml`, lu au lancement du jeu : chances qu'un
-passant accepte, cadence, place et taille de l'échiquier, Maia ou non, touche du clavier. Chaque
-réglage y est expliqué.
+Everything is set in `mods\LarpChess\mods\larp_chess.toml`, read when the game starts: how often a
+pedestrian accepts, the clock, where the board is and how large, Maia or not, the language of the
+messages (`"en"` or `"fr"`). Each setting is explained there.
 
-En cas de souci, mets `debug = true` et regarde `mods\LarpChess\zrox.log`.
+If something goes wrong, set `debug = true` and look at `mods\LarpChess\zrox.log`.
 
-## Ce que contient le dépôt
+## What is in the repository
 
-| Dossier | Contenu |
+| Folder | Contents |
 |---|---|
-| `core` | Les échecs sans le jeu : règles, déroulement d'une partie, dessin de l'échiquier, dialogue avec Lc0. Se teste seul avec `cargo test`. |
-| `mod` | Le mod lui-même : passants, manette, affichage dans le jeu. |
-| `loader` | `LarpChess.dll`, que LARP charge et qui branche le mod dans le jeu. |
-| `zrox` | Une copie de Z-ROX 0.2.7, le cadre sur lequel le mod est construit. |
-| `CONCEPTION.md` | Les idées et la feuille de route. |
+| `core` | Chess without the game: the rules, how a game goes, drawing the board, talking to Lc0. Tested on its own with `cargo test`. |
+| `mod` | The mod itself: pedestrians, controller, display in the game. |
+| `loader` | `LarpChess.dll`, which LARP loads and which links the mod into the game. |
+| `zrox` | A copy of Z-ROX 0.2.7, the framework the mod is built on. |
+| `CONCEPTION.md` | Design notes and the roadmap (in French). |
 
-## Crédits et licence
+## Credits and licence
 
-- **Z-ROX** (GPL-3.0-or-later) : le cadre de mods, copié dans `zrox` avec une petite addition
-  (`ui::extent`, la taille de l'interface du jeu).
-- **LarpFPV** (GPL-3.0-or-later) : le chargeur et la réservation de la manette en sont adaptés.
-- **Lc0** (GPL-3.0) et **Maia** (GPL-3.0) : l'adversaire, à télécharger à part.
+- **Z-ROX** (GPL-3.0-or-later): the mod framework, copied into `zrox` with one small addition
+  (`ui::extent`, the size of the game's interface).
+- **LarpFPV** (GPL-3.0-or-later): the loader and the controller hold are adapted from it.
+- **Lc0** (GPL-3.0) and **Maia** (GPL-3.0): the opponent, to be downloaded separately.
 
-LarpChess est distribué sous licence **GPL-3.0-or-later** (voir `LICENSE`).
+LarpChess is distributed under the **GPL-3.0-or-later** licence (see `LICENSE`).
 
-Le code a été écrit en grande partie avec l'aide d'une IA (Claude), puis essayé en jeu.
+Most of the code was written with the help of an AI (Claude), then tried in game.
 
-Ce projet n'est lié ni à Rockstar Games ni à Take-Two Interactive, et ne contient aucun fichier
-du jeu.
+This project is not affiliated with Rockstar Games or Take-Two Interactive, and contains no game
+files.

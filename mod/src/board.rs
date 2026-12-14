@@ -7,7 +7,7 @@ use alloc::vec;
 use alloc::vec::Vec;
 
 use larp_chess_core::chess::{kind, BLACK, EMPTY};
-use larp_chess_core::game::Match;
+use larp_chess_core::game::{Match, PROMOTIONS};
 use larp_chess_core::render::{self, Mark};
 use zrox::textures::{self, ImageRect, RuntimeTexture, TextureDict};
 use zrox::{Game, Result};
@@ -43,9 +43,13 @@ pub enum Tex {
     Glyph(u8),
     /// A clock's plate: `true` for the side whose clock runs.
     Panel(bool),
+    /// The plate under a piece the player can choose (what a pawn becomes).
+    Plate,
+    /// The mod's line in the game's list of what the buttons do.
+    Prompt,
 }
 
-const TEX_COUNT: usize = 1 + 12 + 6 + 11 + 2;
+const TEX_COUNT: usize = 1 + 12 + 6 + 11 + 2 + 1 + 1;
 
 impl Tex {
     fn index(self) -> usize {
@@ -55,6 +59,8 @@ impl Tex {
             Tex::Mark(m) => 13 + Mark::ALL.iter().position(|x| *x == m).unwrap_or(0),
             Tex::Glyph(g) => 19 + g.min(10) as usize,
             Tex::Panel(running) => 30 + running as usize,
+            Tex::Plate => 32,
+            Tex::Prompt => 33,
         }
     }
 
@@ -65,21 +71,31 @@ impl Tex {
             7..=12 => Tex::Piece((i as u8 - 6) | BLACK),
             13..=18 => Tex::Mark(Mark::ALL[i - 13]),
             19..=29 => Tex::Glyph((i - 19) as u8),
-            _ => Tex::Panel(i == 31),
+            30 | 31 => Tex::Panel(i == 31),
+            32 => Tex::Plate,
+            _ => Tex::Prompt,
         }
     }
 
     fn size(self) -> (usize, usize) {
         match self {
             Tex::Board => (render::BOARD, render::BOARD),
-            Tex::Piece(_) | Tex::Mark(_) => (render::SQUARE, render::SQUARE),
+            Tex::Piece(_) | Tex::Mark(_) | Tex::Plate => (render::SQUARE, render::SQUARE),
             Tex::Glyph(_) => (render::GLYPH_W, render::GLYPH_H),
             Tex::Panel(_) => (render::PANEL_W, render::PANEL_H),
+            // Drawn at its full size, not enlarged: see `pixels`.
+            Tex::Prompt => (render::PROMPT_W / DETAIL, render::PROMPT_H / DETAIL),
         }
     }
 
     /// Its pixels, each drawn [`DETAIL`] times as large: `size()` times `DETAIL` a side.
     fn pixels(self) -> Vec<u8> {
+        if self == Tex::Prompt {
+            // Smooth letters, drawn at the size they are shown at.
+            let mut px = vec![0u8; render::PROMPT_W * render::PROMPT_H * 4];
+            render::prompt(if crate::text::french() { b"eCHECS" } else { b"CHESS" }, &mut px);
+            return px;
+        }
         let (w, h) = self.size();
         let mut px = vec![0u8; w * h * 4];
         match self {
@@ -88,6 +104,8 @@ impl Tex {
             Tex::Mark(m) => render::mark(m, &mut px),
             Tex::Glyph(g) => render::glyph(if g < 10 { b'0' + g } else { b':' }, &mut px),
             Tex::Panel(running) => render::panel(running, &mut px),
+            Tex::Plate => render::plate(&mut px),
+            Tex::Prompt => {}
         }
         let mut fine = vec![0u8; px.len() * DETAIL * DETAIL];
         for y in 0..h * DETAIL {
@@ -102,6 +120,10 @@ impl Tex {
 
     /// The name of its texture dictionary (and of the one texture in it).
     fn name(self) -> String {
+        if self == Tex::Prompt {
+            // One per language: a texture left by an earlier copy of the mod may be the other's.
+            return format!("larpchess_prompt_{}", if crate::text::french() { "fr" } else { "en" });
+        }
         format!("larpchess_x{DETAIL}_{:02}", self.index())
     }
 }
@@ -267,6 +289,9 @@ const ID_SELECTED: u32 = 303;
 const ID_CURSOR: u32 = 304;
 const ID_PANEL: u32 = 400;
 const ID_GLYPH: u32 = 410;
+const ID_CHOICE_PLATE: u32 = 500;
+const ID_CHOICE_PIECE: u32 = 510;
+const ID_CHOICE_CURSOR: u32 = 520;
 
 impl Screen {
     pub fn new(layout: Layout) -> Self {
@@ -324,8 +349,21 @@ impl Screen {
                 mark(ID_TARGET + t.to as u32, kind, t.to, &mut items);
             }
         }
-        if running {
+        let promoting = m.promoting();
+        if running && promoting.is_none() {
             mark(ID_CURSOR, Mark::Cursor, m.cursor(), &mut items);
+        }
+        if let Some(asked) = promoting {
+            // What the pawn can become, down its file from the square it reaches, each on a plate
+            // that hides the board under it; the cursor is on the one chosen for now. They come
+            // last, so they lie over the pieces and marks of those squares.
+            let colour = if m.player_white() { 0 } else { BLACK };
+            for (n, piece) in PROMOTIONS.iter().enumerate() {
+                let (x, y) = at(asked.square(n));
+                items.push(Item { id: ID_CHOICE_PLATE + n as u32, tex: Tex::Plate, x: x + shift, y });
+                items.push(Item { id: ID_CHOICE_PIECE + n as u32, tex: Tex::Piece(piece | colour), x: x + shift, y });
+            }
+            mark(ID_CHOICE_CURSOR, Mark::Cursor, asked.square(asked.choice), &mut items);
         }
         for (row, player) in [(0u32, false), (1, true)] {
             let y = if player { bottom } else { top } + CLOCK_PAD_Y;
@@ -359,6 +397,54 @@ impl Screen {
     pub fn hide(&mut self, g: &Game<'_>) {
         for item in self.shown.drain(..) {
             g.hide_image(item.id);
+        }
+    }
+}
+
+const ID_PROMPT: u32 = 900;
+/// The game's interface is laid out for a screen this wide; its list of what the buttons do is
+/// at the bottom right. Measured on a picture of the game: the buttons' middles are this far
+/// from the left, the lines this far apart, and the first of the game's own lines this far down
+/// (as shares of the screen's width and height).
+const UI_WIDE: f32 = 3840.0;
+const LIST_BUTTON_X: f32 = 0.972;
+const LIST_FIRST_Y: f32 = 0.849;
+const LIST_STEP_Y: f32 = 0.048;
+
+/// The mod's line in the game's list of what the buttons do while a pedestrian is aimed at:
+/// "CHESS" and the D-pad's right arm, one line above the game's own.
+#[derive(Default)]
+pub struct Prompt {
+    shown: bool,
+}
+
+impl Prompt {
+    pub const fn new() -> Self {
+        Self { shown: false }
+    }
+
+    /// Shows the line or takes it away. Call on the mod's own tick.
+    pub fn set(&mut self, g: &Game<'_>, assets: &Assets, on: bool) {
+        if on == self.shown {
+            return;
+        }
+        if !on {
+            g.hide_image(ID_PROMPT);
+            self.shown = false;
+            return;
+        }
+        let Some(dict) = assets.dict(Tex::Prompt) else { return };
+        // SAFETY: on Z-ROX's home thread, inside the hook (a tick of the mod).
+        let (ui_w, ui_h) = unsafe { zrox_rt::ui::extent() }.unwrap_or(DEFAULT_UI);
+        let scale = ui_w / UI_WIDE;
+        let rect = ImageRect {
+            x: ui_w * LIST_BUTTON_X - render::PROMPT_BUTTON_X * scale,
+            y: ui_h * (LIST_FIRST_Y - LIST_STEP_Y) - render::PROMPT_MIDDLE_Y * scale,
+            width: render::PROMPT_W as f32 * scale,
+            height: render::PROMPT_H as f32 * scale,
+        };
+        if g.show_image(ID_PROMPT, dict, textures::hash(&Tex::Prompt.name()), rect).is_ok() {
+            self.shown = true;
         }
     }
 }

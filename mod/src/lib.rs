@@ -1,9 +1,10 @@
-//! LarpChess v0.2: ask a pedestrian for a game of chess, and play it.
+//! LarpChess: ask a pedestrian for a game of chess, and play it.
 //!
-//! Aim (LT) at a pedestrian within a few metres and press D-pad right, or press F11 while looking
-//! at one: the pedestrian turns to the player and answers yes or no. On a yes a board comes up on
-//! screen and the game starts, 10 minutes plus 1 second a move by default, against a small
-//! built-in opponent whose care depends on the pedestrian.
+//! Aim (LT) at a pedestrian within a few metres and press D-pad right: the pedestrian turns to
+//! the player and answers yes or no. On a yes a board comes up on screen and the game starts, 10
+//! minutes plus 1 second a move by default, against Maia at the pedestrian's own strength (or a
+//! small built-in opponent where Maia is not installed). On the keyboard the same controls are
+//! reached through Larp's own key bindings, which hand the game a controller.
 //!
 //! During a game: D-pad or left stick moves the cursor, A picks a piece up and puts it down, B
 //! puts it back, Y twice resigns. The character stands still (the controller is kept from it) and
@@ -18,6 +19,19 @@
 //! * `board_side` (`"right"`, `"left"` or `"center"`), `board_width` (percent of the screen's
 //!   width, 20 to 45) and `board_margin` (distance from the screen's edge, in thousandths of its
 //!   width): where the board is and how large. Default right, 36, 20.
+//! * `maia`: `false` to always play the built-in opponent. Default true.
+//! * `weakest`, `strongest`: the pedestrians' strengths go from one to the other (Elo, in
+//!   hundreds from 600 to 1900). Default 600 and 1900.
+//! * `prompt`: `true` adds a line, "CHESS" and the D-pad's right arm, to the game's list of what
+//!   the buttons do while a pedestrian who can be asked is aimed at. Default true.
+//! * `hint`: `true` says the same in the game's hint box. Default false.
+//! * `resigns`: `false` and no opponent ever gives a lost game up. Default true.
+//! * `stubborn_percent`: how many pedestrians in a hundred play a lost game on to the end whatever
+//!   happens. Default 25.
+//! * `subtitles`: `true` puts what a pedestrian says in the game's subtitles (seen only with the
+//!   game's subtitles on) rather than in the hint box. Default false.
+//! * `sore_losers`: `false` and no pedestrian attacks the player for having lost. Default true.
+//! * `language`: `"en"` or `"fr"`, the language of the messages. Default English.
 //! * `debug`: `true` writes what the mod sees to `zrox.log`. Default false.
 
 #![no_std]
@@ -28,7 +42,9 @@ mod board;
 mod gamepad;
 mod input;
 mod maia;
+mod notes;
 mod pad;
+mod text;
 
 use alloc::boxed::Box;
 use alloc::format;
@@ -37,8 +53,11 @@ use core::cell::RefCell;
 
 use gamepad::bits;
 use larp_chess_core::engine::Engine;
-use larp_chess_core::game::{Button, Ending, Event, Match, Reason};
-use zrox::{controls, look_direction, Flow, Gait, Game, Key, Mod, Ped, RelationshipGroup, Result, ScriptHandle, Task, TaskStatus, Vec3};
+use larp_chess_core::game::{Button, Ending, Event, Match};
+use larp_chess_core::nerve::{ahead, Despair, Nerve};
+use text::t;
+use zrox::query::Hits;
+use zrox::{controls, look_direction, Flow, Gait, Game, Mod, Ped, RelationshipGroup, Result, ScriptHandle, Task, TaskStatus, Vec3};
 
 /// How often the mod looks at things.
 const TICK_MS: u64 = 30;
@@ -66,6 +85,8 @@ const HOLD_EVERY_MS: u64 = 15_000;
 const DRIFT_M: f32 = 1.5;
 /// Back this close to its spot, it turns to the player again.
 const BACK_M: f32 = 0.8;
+/// How far from the player an opponent called back to it comes to stand (m).
+const STAND_BY_M: f32 = 1.6;
 /// The opponent is not calmed or sent back more often than this.
 const CALM_EVERY_MS: u64 = 2500;
 /// An opponent moving this fast (m/s) is running from something: it is let go.
@@ -76,9 +97,36 @@ const LEAVE_M: f32 = 20.0;
 const AWAY_MAX_MS: u64 = 25_000;
 /// The final position stays on screen this long.
 const RESULT_MS: u64 = 7000;
-
-const HINT: &str = "Proposer une partie d'échecs : croix directionnelle droite (ou F11)";
-const CONTROLS: &str = "Croix ou stick gauche : déplacer le curseur. A : prendre puis poser une pièce. B : reposer. Y deux fois : abandonner.";
+/// How long what the pedestrian answers stays in the subtitles.
+const REFUSAL_MS: u64 = 4000;
+const ACCEPT_LINE_MS: u64 = 4000;
+/// The last of a pedestrian's switches (config flags) the game has.
+const LAST_SWITCH: u32 = 0x45B;
+/// How often the game's movies are looked at for the log, away from any pedestrian.
+const MOVIES_EVERY_MS: u64 = 2000;
+/// How long after the result a pedestrian who takes it badly acts on it.
+const PARTING_AFTER_MS: u64 = 2500;
+/// Out of a hundred pedestrians who lose: so many attack the player, and so many (those
+/// included) take it badly at all. Out of a hundred who win, so many gloat.
+const FURIOUS_PERCENT: u64 = 15;
+const SORE_PERCENT: u64 = 45;
+const GLOATING_PERCENT: u64 = 40;
+/// Someone this close over what is under them (m), and not moving, is sitting: measured in game,
+/// 0.04 m over a bench sitting and 1.03 m over the ground standing. Where that can't be measured,
+/// a pedestrian this much lower than the player is taken to sit (0.54 m was measured).
+const SEATED_UNDER_M: f32 = 0.55;
+const SEATED_LOWER_M: f32 = 0.3;
+const SEATED_SPEED: f32 = 0.3;
+/// How far down the ground is looked for under a pedestrian (m).
+const GROUND_REACH_M: f32 = 3.0;
+/// A sitting opponent this far from where it sat (m) has got up.
+const GOT_UP_M: f32 = 0.45;
+/// How often the civilians' group is looked for until the game has it.
+const CIVILIANS_EVERY_MS: u64 = 5000;
+/// A walk back the pedestrian hasn't started after this long is asked for again.
+const WALK_BACK_PATIENCE_MS: u64 = 4000;
+/// How long the player's character is given to turn to its opponent when a game begins.
+const TURN_TO_OPPONENT_MS: u32 = 2500;
 
 struct Config {
     accept_percent: u64,
@@ -91,6 +139,22 @@ struct Config {
     board_margin: f32,
     /// The opponent is Maia when it is installed (the built-in opponent otherwise).
     maia: bool,
+    /// The messages are in French rather than English.
+    french: bool,
+    /// Some pedestrians attack the player when they lose.
+    sore_losers: bool,
+    /// Opponents give lost games up, but for this many in a hundred who never do.
+    resigns: bool,
+    stubborn_percent: u64,
+    /// What a pedestrian says goes to the game's subtitles rather than to the hint box.
+    subtitles: bool,
+    /// Aiming at a pedestrian who can be asked shows how to ask: in the hint box, and as a line
+    /// in the game's list of what the buttons do.
+    hint: bool,
+    prompt: bool,
+    /// The weakest and the strongest pedestrian (Elo, multiples of a hundred).
+    weakest: u32,
+    strongest: u32,
     debug: bool,
 }
 
@@ -100,14 +164,29 @@ struct Play {
     /// Maia, while it plays the opponent's moves.
     engine: Option<Engine>,
     ped: ScriptHandle,
+    /// What tells this pedestrian from the others (its temper comes from it).
+    ped_address: usize,
     screen: board::Screen,
     hold_at: u64,
     /// Where the opponent stood when the game began, and the task that keeps it there.
     spot: Vec3,
-    hold: Task,
+    hold: Option<Task>,
+    /// What it takes for this opponent to give a lost game up (`None`: it never does), and how
+    /// many hopeless turns it has had.
+    nerve: Option<Nerve>,
+    despair: Despair,
     hold_status: TaskStatus,
+    /// What the opponent does about the result, and when; and whether it has gone its own way
+    /// since (it is not sent on its way again).
+    parting: Option<(u64, Parting)>,
+    gone: bool,
+    /// The opponent was sitting when asked and is left as it is, with no task, until it gets up.
+    seated: bool,
     /// The opponent wandered off and is walking back to its spot.
     returning: bool,
+    /// Its spot is the seat it got up from: no place to walk back to (a walk there was seen never
+    /// to start, the pedestrian going its own way meanwhile).
+    spot_is_seat: bool,
     /// When it may next be calmed or sent back, and since when it has been off its spot.
     calm_at: u64,
     away_since: Option<u64>,
@@ -119,13 +198,15 @@ struct Play {
     ped_health: i32,
     my_health: i32,
     warned_unblocked: bool,
+    /// The task that turned the player's character to its opponent when the game began.
+    turn: Option<Task>,
 }
 
 enum Phase {
     /// Nobody asked.
     Idle,
     /// A pedestrian was asked and has not answered yet.
-    Asked { ped: ScriptHandle, at: u64, hurried: bool },
+    Asked { ped: ScriptHandle, at: u64, hurried: bool, seated: bool },
     Playing(Box<Play>),
     /// The game is over and its last position still shown.
     Finished { play: Box<Play>, until: u64 },
@@ -134,9 +215,20 @@ enum Phase {
 }
 
 /// Why a game stops.
+/// How a pedestrian who takes a lost game badly leaves it.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+enum Parting {
+    /// It goes for the player.
+    Attack,
+    /// It walks off without a word more.
+    WalkOff,
+}
+
 enum Stop {
     Ended(Ending),
     CalledOff(&'static str),
+    /// Called off by something that frightens the opponent: it runs from the player.
+    Scared(&'static str),
 }
 
 struct State {
@@ -146,15 +238,21 @@ struct State {
     assets: board::Assets,
     /// The context control was down on the last tick (for edge detection).
     context_was_down: bool,
-    /// F11 was pressed since the last tick.
-    key_asked: bool,
-    /// The hint is up, and until when it stays without a pedestrian aimed at.
-    hinting: bool,
+    /// Until when the hint stays up without a pedestrian aimed at.
     hint_until: u64,
     /// The address of the last pedestrian who refused, and when.
     refused: Option<(usize, u64)>,
     /// The group a pedestrian goes back to after the encounter, if the game has it.
     civilians: Option<RelationshipGroup>,
+    /// When it is looked for next, and whether the game's groups were written to the log.
+    civilians_at: u64,
+    /// The mod's line in the game's list of what the buttons do, and whether this tick wants it.
+    prompt: board::Prompt,
+    prompt_wanted: bool,
+    /// The game's movies as last written to the log, and when they are looked at next.
+    movies: alloc::string::String,
+    movies_at: u64,
+    groups_logged: bool,
     /// The game's timer when last read, and when it last moved (to notice the pause menu).
     timer: u64,
     timer_moved: u64,
@@ -174,6 +272,10 @@ fn register(m: &mut Mod) {
     m.description("LarpChess: challenge almost any pedestrian to a game of chess.");
 
     let number = |m: &Mod, key: &str, default: f32| m.setting(key).and_then(|s| s.trim().parse::<f32>().ok()).filter(|v| v.is_finite()).unwrap_or(default);
+    // Whole hundreds within what there is, the weakest no stronger than the strongest.
+    let rating = |m: &mut Mod, key: &str, default: u32| (m.setting_u64(key).map_or(default, |v| v.min(9999) as u32) / maia::STEP * maia::STEP).clamp(maia::WEAKEST, maia::STRONGEST);
+    let weakest = rating(m, "weakest", maia::WEAKEST);
+    let strongest = rating(m, "strongest", maia::STRONGEST).max(weakest);
     let cfg = Config {
         accept_percent: m.setting_u64("accept_percent").unwrap_or(60).min(100),
         reach_m: number(m, "reach_m", 4.5).clamp(1.5, 10.0),
@@ -188,19 +290,33 @@ fn register(m: &mut Mod) {
         board_width: number(m, "board_width", 36.0).clamp(20.0, 45.0),
         board_margin: number(m, "board_margin", 20.0).clamp(0.0, 150.0),
         maia: m.setting_bool("maia").unwrap_or(true),
+        sore_losers: m.setting_bool("sore_losers").unwrap_or(true),
+        resigns: m.setting_bool("resigns").unwrap_or(true),
+        stubborn_percent: m.setting_u64("stubborn_percent").unwrap_or(25).min(100),
+        subtitles: m.setting_bool("subtitles").unwrap_or(false),
+        hint: m.setting_bool("hint").unwrap_or(false),
+        prompt: m.setting_bool("prompt").unwrap_or(true),
+        weakest,
+        strongest,
+        french: m.setting("language").is_some_and(|s| s.trim().trim_matches('"').eq_ignore_ascii_case("fr")),
         debug: m.setting_bool("debug").unwrap_or(false),
     };
+    text::set_french(cfg.french);
     let state = Rc::new(RefCell::new(State {
         cfg,
         phase: Phase::Idle,
         input: input::Input::new(),
         assets: board::Assets::new(),
         context_was_down: false,
-        key_asked: false,
-        hinting: false,
         hint_until: 0,
         refused: None,
         civilians: None,
+        civilians_at: 0,
+        prompt: board::Prompt::new(),
+        prompt_wanted: false,
+        movies: alloc::string::String::new(),
+        movies_at: 0,
+        groups_logged: false,
         timer: 0,
         timer_moved: 0,
         started: false,
@@ -211,33 +327,48 @@ fn register(m: &mut Mod) {
         debug_held: 0,
     }));
 
-    let s = state.clone();
-    m.action("propose_chess", Key::F11, move |_| {
-        s.borrow_mut().key_asked = true;
-        Ok(())
-    });
-
     m.on_start(move |g| {
         let s = state.clone();
         g.every(TICK_MS, move |g| {
             // An error on one tick (a pedestrian gone, a loading screen) must not stop the mod.
-            if let Err(e) = tick(g, &mut s.borrow_mut()) {
+            let s = &mut *s.borrow_mut();
+            if let Err(e) = tick(g, s) {
                 zrox::log!("larp_chess: {e:?}");
             }
+            // Whatever the tick came to: the line is up only while this tick asked for it.
+            s.prompt.set(g, &s.assets, s.prompt_wanted);
             Ok(Flow::Continue)
         });
-        zrox::log!("larp_chess 0.2.1 started");
+        zrox::log!("larp_chess 0.5.1 started");
         Ok(())
     });
 }
 
 fn tick(g: &Game<'_>, s: &mut State) -> Result<()> {
     let now = g.now_ms();
-    if !s.started {
+    s.prompt_wanted = false;
+    if s.civilians.is_none() && now >= s.civilians_at {
+        // Where a pedestrian made a friend for the encounter is put back afterwards. The game has
+        // no groups yet when the mod starts (the world is still loading): looked for until found.
+        s.civilians_at = now + CIVILIANS_EVERY_MS;
+        s.civilians = ["CIV", "CIVMALE", "CIVFEMALE"].into_iter().map(RelationshipGroup::from_name).find(|group| g.has_relationship_group(*group));
+        let groups = g.relationship_groups();
+        if s.civilians.is_some() {
+            zrox::log!("larp_chess: civilian group found ({} groups in the game)", groups.len());
+        } else if !s.started {
+            zrox::log!("larp_chess: civilian group not found yet ({} groups in the game)", groups.len());
+        } else if s.cfg.debug && !groups.is_empty() && !s.groups_logged {
+            // The game is up and has groups, none by the names tried: which ones, to find out.
+            s.groups_logged = true;
+            for some in groups.chunks(12) {
+                let mut line = alloc::string::String::new();
+                for group in some {
+                    line.push_str(&format!(" {:08x}", group.hash()));
+                }
+                zrox::log!("larp_chess debug: civilian group not among the game's groups:{line}");
+            }
+        }
         s.started = true;
-        // Where a pedestrian made a friend for the encounter is put back afterwards.
-        s.civilians = ["CIVMALE", "CIVFEMALE"].into_iter().map(RelationshipGroup::from_name).find(|group| g.has_relationship_group(*group));
-        zrox::log!("larp_chess: civilian group {}", if s.civilians.is_some() { "found" } else { "not found (a befriended pedestrian stays a friend)" });
     }
     gamepad::install();
     s.assets.step(g, now);
@@ -248,7 +379,7 @@ fn tick(g: &Game<'_>, s: &mut State) -> Result<()> {
         s.timer_moved = now;
     }
     let paused = now.saturating_sub(s.timer_moved) >= PAUSE_AFTER_MS;
-    let key_asked = core::mem::take(&mut s.key_asked);
+    notes::tick(g);
 
     if s.cfg.debug {
         s.gap_max = s.gap_max.max(now.saturating_sub(s.tick_prev));
@@ -266,21 +397,32 @@ fn tick(g: &Game<'_>, s: &mut State) -> Result<()> {
         }
     }
 
+    if s.cfg.debug && matches!(s.phase, Phase::Idle) && now >= s.movies_at && !paused {
+        s.movies_at = now + MOVIES_EVERY_MS;
+        if now >= s.hint_until + MOVIES_EVERY_MS {
+            log_movies(g, s, "not aiming");
+        }
+    }
     let phase = core::mem::replace(&mut s.phase, Phase::Idle);
     s.phase = match phase {
-        Phase::Idle => idle(g, s, now, &frame, key_asked)?,
-        Phase::Asked { ped, at, hurried } => {
+        Phase::Idle => idle(g, s, now, &frame)?,
+        Phase::Asked { ped, at, hurried, seated } => {
             if now.saturating_sub(at) >= ANSWER_AFTER_MS {
-                answer(g, s, ped, hurried, now)?
+                answer(g, s, ped, hurried, seated, now)?
             } else {
-                Phase::Asked { ped, at, hurried }
+                Phase::Asked { ped, at, hurried, seated }
             }
         }
         Phase::Playing(play) => playing(g, s, play, now, &frame, paused),
         Phase::Finished { mut play, until } => {
+            if play.parting.is_some_and(|(at, _)| now >= at) {
+                part(g, s, &mut play);
+            }
             if now >= until {
                 play.screen.hide(g);
-                release(g, s, play.ped);
+                if !play.gone {
+                    release(g, s, play.ped, play.seated);
+                }
                 Phase::Cooldown { until: now + COOLDOWN_MS }
             } else {
                 Phase::Finished { play, until }
@@ -297,59 +439,53 @@ fn tick(g: &Game<'_>, s: &mut State) -> Result<()> {
     Ok(())
 }
 
-fn idle(g: &Game<'_>, s: &mut State, now: u64, frame: &input::Frame, key_asked: bool) -> Result<Phase> {
+fn idle(g: &Game<'_>, s: &mut State, now: u64, frame: &input::Frame) -> Result<Phase> {
     let context_down = controls::pressed(g, controls::CONTEXT);
     let context_asked = (context_down && !s.context_was_down) || frame.pressed(bits::RIGHT);
     s.context_was_down = context_down;
-    if s.hinting && now >= s.hint_until {
-        s.hinting = false;
-        let _ = g.clear_help_text();
+    if now >= s.hint_until {
+        notes::release(g);
     }
 
     // The aim camera only comes up with a weapon in hand, so the trigger itself counts too:
     // empty-handed, LT focuses on a pedestrian without an aim camera.
     let aiming = g.is_aiming() || frame.held(bits::LT) || controls::pressed(g, controls::AIM);
-    // F11 asks whoever stands in the middle of the view, aiming or not.
-    let asked = key_asked || (aiming && context_asked);
-    if !aiming && !key_asked {
+    if !aiming {
         return Ok(Phase::Idle);
     }
+    let asked = context_asked;
 
     let me = g.player()?;
     let on_foot = me.vehicle()?.is_none();
     let (target, scan) = if on_foot { aimed_ped(g, me.position()?, s.cfg.reach_m) } else { (None, Scan::default()) };
     if s.cfg.debug && asked {
-        zrox::log!("larp_chess debug: asked (f11={key_asked}) on_foot={on_foot} target={} {scan:?}", target.is_some());
+        zrox::log!("larp_chess debug: asked on_foot={on_foot} target={} {scan:?}", target.is_some());
     }
     let Some(ped) = target else {
-        if key_asked {
-            let why = if !on_foot {
-                "LarpChess : descends du véhicule pour proposer une partie."
-            } else if scan.near == 0 {
-                "LarpChess : personne à portée. Approche-toi d'un passant."
-            } else if scan.in_view == 0 {
-                "LarpChess : aucun passant devant toi. Tourne la caméra vers lui."
-            } else {
-                "LarpChess : ce passant ne peut pas jouer (en véhicule ou personnage de mission)."
-            };
-            g.notify(why)?;
-        }
         return Ok(Phase::Idle);
     };
 
     if !asked {
-        // Shown once and left up while the pedestrian stays aimed at: the game queues help texts
-        // one after the other, so showing it again and again would leave a pile of them.
+        // Put up once and left up while the pedestrian stays aimed at.
         s.hint_until = now + HINT_KEEP_MS;
-        if !s.hinting {
-            s.hinting = true;
-            g.help_text_until_cleared(HINT)?;
+        if s.cfg.hint {
+            notes::hold(g, t().hint);
+        }
+        s.prompt_wanted = s.cfg.prompt;
+        if s.cfg.debug {
+            // Which of the game's own movies are up while a pedestrian is aimed at: the one that
+            // lists what the buttons do there is where a line of the mod's own would belong.
+            log_movies(g, s, "aiming at a pedestrian");
         }
         return Ok(Phase::Idle);
     }
 
     // Read before the pedestrian is told to stop.
     let hurried = ped.speed().unwrap_or(0.0) > HURRY_SPEED;
+    let seated = is_seated(g, &ped, &me);
+    if s.cfg.debug {
+        describe(g, &ped, &me, seated);
+    }
     let handle = ped.handle()?;
     if s.cfg.friendly {
         // Before anything else: a friend doesn't cower or square up for being aimed at.
@@ -358,11 +494,79 @@ fn idle(g: &Game<'_>, s: &mut State, now: u64, frame: &input::Frame, key_asked: 
         }
     }
     // The pedestrian's own tasks are left alone (dropping them at once startles it): turning to
-    // the player takes their place.
-    ped.face(&me.entity(), Some((ANSWER_AFTER_MS + 6000) as u32))?;
-    s.hinting = false;
-    say(g, "Tu proposes : « Une petite partie d'échecs ? »", ANSWER_AFTER_MS as u32);
-    Ok(Phase::Asked { ped: handle, at: now, hurried })
+    // the player takes their place. One that sits is given nothing at all: any task gets it up.
+    if !seated {
+        ped.face(&me.entity(), Some((ANSWER_AFTER_MS + 6000) as u32))?;
+    }
+    notes::say(g, t().asking, ANSWER_AFTER_MS);
+    Ok(Phase::Asked { ped: handle, at: now, hurried, seated })
+}
+
+/// How high a pedestrian is over what is under it (the ground, a bench): about a metre standing,
+/// half of that or less sitting. `None` where the game can't tell.
+fn over_ground(g: &Game<'_>, ped: &Ped<'_>) -> Option<f32> {
+    let at = ped.position().ok()?;
+    let below = Vec3::new(at.x, at.y, at.z - GROUND_REACH_M);
+    let hit = g.raycast(at, below, Hits::MAP | Hits::OBJECTS, Some(&ped.entity())).ok()??;
+    Some(at.z - hit.position.z)
+}
+
+/// Whether the player's character sits: still, and close over what is under it.
+fn player_seated(g: &Game<'_>, me: &Ped<'_>) -> bool {
+    me.speed().unwrap_or(1.0) <= SEATED_SPEED && over_ground(g, me).is_some_and(|h| h < SEATED_UNDER_M)
+}
+
+/// Whether a pedestrian sits (on a bench, a wall, the ground): still, and close over what is
+/// under it. Where that can't be found, lower than the player by what a sitting pedestrian is on
+/// level ground.
+fn is_seated(g: &Game<'_>, ped: &Ped<'_>, me: &Ped<'_>) -> bool {
+    if ped.speed().unwrap_or(1.0) > SEATED_SPEED {
+        return false;
+    }
+    match over_ground(g, ped) {
+        Some(its) => its < SEATED_UNDER_M,
+        None => match (ped.position(), me.position()) {
+            (Ok(at), Ok(mine)) => (SEATED_LOWER_M..0.8).contains(&(mine.z - at.z)),
+            _ => false,
+        },
+    }
+}
+
+/// For the log: the game's own movies on screen, when they are not the ones last written down.
+fn log_movies(g: &Game<'_>, s: &mut State, when: &str) {
+    let mut names = alloc::string::String::new();
+    for movie in g.game_movies() {
+        names.push_str(&format!(" {}({})", movie.name, movie.order));
+    }
+    if names != s.movies {
+        zrox::log!("larp_chess debug: the game's movies, {when}:{names}");
+        s.movies = names;
+    }
+}
+
+/// For the log: what the game says of a pedestrian the moment it is asked (how fast it moves, how
+/// high it is next to the player, which of its switches are on). The switches have no names in
+/// this game; comparing a pedestrian that sits with one that stands is how the one that means
+/// "sitting" is looked for.
+fn describe(g: &Game<'_>, ped: &Ped<'_>, me: &Ped<'_>, seated: bool) {
+    let (Ok(at), Ok(mine)) = (ped.position(), me.position()) else { return };
+    zrox::log!(
+        "larp_chess debug: asked ped {:#x}: {:.2} m/s, {:.2} m away, {:+.2} m above the player; over the ground: it {:?}, the player {:?}; seated={seated}",
+        ped.address(),
+        ped.speed().unwrap_or(0.0),
+        at.distance(mine),
+        at.z - mine.z,
+        over_ground(g, ped),
+        over_ground(g, me)
+    );
+    let on: alloc::vec::Vec<u32> = (0..=LAST_SWITCH).filter(|&flag| ped.config_flag(flag).unwrap_or(false)).collect();
+    for line in on.chunks(40) {
+        let mut text = alloc::string::String::new();
+        for flag in line {
+            text.push_str(&format!(" {flag}"));
+        }
+        zrox::log!("larp_chess debug: asked ped {:#x} switches on:{text}", ped.address());
+    }
 }
 
 /// The pedestrian the player looks at: on foot, part of the ambient world, within `reach` metres
@@ -434,7 +638,7 @@ fn flat_unit(v: Vec3) -> Option<Vec3> {
     (len > 0.05).then(|| flat * (1.0 / len))
 }
 
-fn answer(g: &Game<'_>, s: &mut State, handle: ScriptHandle, hurried: bool, now: u64) -> Result<Phase> {
+fn answer(g: &Game<'_>, s: &mut State, handle: ScriptHandle, hurried: bool, seated: bool, now: u64) -> Result<Phase> {
     let cooldown = Phase::Cooldown { until: now + COOLDOWN_MS };
     let Some(ped) = g.ped_from_handle(handle).filter(|p| p.is_alive()) else {
         // Gone in the meantime: nothing to say.
@@ -446,47 +650,51 @@ fn answer(g: &Game<'_>, s: &mut State, handle: ScriptHandle, hurried: bool, now:
     let armed = me.is_armed().unwrap_or(false);
     let remembered = s.refused.is_some_and(|(who, when)| who == address && now.saturating_sub(when) < REFUSAL_MEMORY_MS);
 
-    let (yes, line) = if remembered {
-        (false, "« Je t'ai déjà dit non. »")
+    let answers = &t().answers;
+    // What it says, and for a no what the player is told of the reason.
+    let (line, refusal) = if remembered {
+        (answers.again.0, Some(answers.again.1))
     } else if armed {
-        (false, "« Range ça d'abord ! »")
+        (answers.armed.0, Some(answers.armed.1))
     } else if wanted {
-        (false, "« Avec les flics à tes trousses ? Non merci. »")
+        (answers.wanted.0, Some(answers.wanted.1))
     } else if hurried {
-        (false, "« Désolé, je suis pressé. »")
+        (answers.hurry.0, Some(answers.hurry.1))
     } else if roll(address, now) < s.cfg.accept_percent {
-        (true, "« Avec plaisir ! »")
+        (answers.yes, None)
     } else {
-        (false, "« Non merci, pas maintenant. »")
+        (answers.no.0, Some(answers.no.1))
     };
+    let yes = refusal.is_none();
     zrox::log!("larp_chess: asked ped {address:#x}: {} ({line})", if yes { "yes" } else { "no" });
 
-    if !yes {
+    if let Some(why) = refusal {
         s.refused = Some((address, now));
-        // Said twice over: the notification stays a while, the box at the top is seen at once.
-        g.notify(&format!("Le passant refuse : {line}"))?;
-        say(g, &format!("Refusé. {line}"), 3500);
+        // The pedestrian's own words, then the reason.
+        let both = notes::spoken(g, s.cfg.subtitles, line, REFUSAL_MS, why);
+        notes::say(g, &both, notes::reading_ms(&both));
         if armed {
             ped.flee_from(&me.entity())?;
             restore_group(s, &ped);
         } else {
-            release(g, s, handle);
+            release(g, s, handle, seated);
         }
         return Ok(cooldown);
     }
     if !s.assets.ready() {
-        g.notify("LarpChess : le passant accepte, mais l'échiquier n'est pas prêt. Réessaie dans un instant (sinon voir zrox.log).")?;
+        notes::say(g, t().not_ready, notes::reading_ms(t().not_ready));
         zrox::log!("larp_chess: accepted but the textures are not ready (failed={})", s.assets.failed());
-        release(g, s, handle);
+        release(g, s, handle, seated);
         return Ok(cooldown);
     }
 
     // Who plays white and how carefully the pedestrian plays are its own, and stay the same.
     let trait_of = roll(address, 0x00C0_FFEE);
     let player_white = roll(address, now) % 2 == 0;
-    let strength = (trait_of % maia::STRENGTHS as u64) as u32;
-    let rating = maia::LOWEST + strength * maia::STEP;
-    let level = 2 + strength as u8;
+    let strengths = (s.cfg.strongest - s.cfg.weakest) / maia::STEP + 1;
+    let rating = s.cfg.weakest + (trait_of % strengths as u64) as u32 * maia::STEP;
+    // The built-in opponent's care, should it play instead: 0 to 10, 2 where the networks begin.
+    let level = if rating < 1100 { ((rating - maia::WEAKEST) / 250) as u8 } else { 2 + ((rating - 1100) / maia::STEP) as u8 };
     // Maia plays the pedestrian when it is there; the built-in opponent otherwise, and from then
     // on should Maia fail in the middle of the game.
     let engine = if s.cfg.maia {
@@ -501,19 +709,43 @@ fn answer(g: &Game<'_>, s: &mut State, handle: ScriptHandle, hurried: bool, now:
         None
     };
     let seed = (address as u64) ^ now.wrapping_mul(0x9E37_79B9_7F4A_7C15);
-    let hold = ped.face(&me.entity(), None)?;
+    // One that sits plays from where it sits, as it is.
+    let hold = if seated { None } else { Some(ped.face(&me.entity(), None)?) };
+    // Face to face: the player's character turns to its opponent too, then stands as it is (the
+    // controller is the board's for the whole game). Sitting, it is left sitting: turning would
+    // get it up.
+    let player_sits = player_seated(g, &me);
+    let turn = if player_sits {
+        None
+    } else {
+        match me.face(&ped.entity(), Some(TURN_TO_OPPONENT_MS)) {
+            Ok(task) => Some(task),
+            Err(e) => {
+                zrox::log!("larp_chess: the player's character couldn't be turned to its opponent: {e:?}");
+                None
+            }
+        }
+    };
     let mut m = Match::new(player_white, level, seed, s.cfg.base_ms, s.cfg.increment_ms);
     m.set_engine(engine.is_some());
     let mut play = Box::new(Play {
         m,
         engine,
         ped: handle,
+        ped_address: address,
         screen: board::Screen::new(board::Layout::placed(s.cfg.board_side, s.cfg.board_width, s.cfg.board_margin)),
         hold_at: now + HOLD_EVERY_MS,
         spot: ped.position()?,
         hold,
-        hold_status: hold.status(g),
+        // Whether it is one to play on to the end is its own, like its temper.
+        nerve: (s.cfg.resigns && roll(address, 0x0057_0B0B) >= s.cfg.stubborn_percent).then(|| Nerve::of(rating)),
+        despair: Despair::new(),
+        hold_status: hold.map_or(TaskStatus::Done, |task| task.status(g)),
+        seated,
+        parting: None,
+        gone: false,
         returning: false,
+        spot_is_seat: false,
         calm_at: 0,
         away_since: None,
         recoveries: 0,
@@ -521,35 +753,60 @@ fn answer(g: &Game<'_>, s: &mut State, handle: ScriptHandle, hurried: bool, now:
         ped_health: ped.health().unwrap_or(0),
         my_health: me.health().unwrap_or(0),
         warned_unblocked: false,
+        turn,
     });
     if let Err(e) = play.screen.show(g, &s.assets, &play.m) {
         play.screen.hide(g);
         zrox::log!("larp_chess: the board can't be shown: {e:?}");
-        g.notify("LarpChess : l'échiquier n'a pas pu être affiché (voir zrox.log).")?;
-        release(g, s, handle);
+        notes::say(g, t().no_board, notes::reading_ms(t().no_board));
+        release(g, s, handle, seated);
         return Ok(cooldown);
     }
-    let colour = if player_white { "les blancs : à toi de commencer" } else { "les noirs : ton adversaire commence" };
-    let strength = if play.engine.is_some() { format!(" Son niveau : environ {rating} Elo.") } else { alloc::string::String::new() };
-    g.notify(&format!(
-        "Le passant accepte : {line} Tu as {colour}. Cadence {} min + {} s.{strength}",
-        s.cfg.base_ms / 60_000,
-        s.cfg.increment_ms / 1000
-    ))?;
-    say(g, CONTROLS, 12_000);
+    // What the pedestrian says, what the game is, then how to play it.
+    let terms = text::accepted(player_white, s.cfg.base_ms / 60_000, s.cfg.increment_ms / 1000, play.engine.is_some().then_some(rating));
+    let terms = notes::spoken(g, s.cfg.subtitles, line, ACCEPT_LINE_MS, &terms);
+    notes::say(g, &terms, notes::reading_ms(&terms));
+    notes::then(g, t().controls, notes::reading_ms(t().controls));
     let colour = if player_white { "white" } else { "black" };
     if play.engine.is_some() {
-        zrox::log!("larp_chess: game started, player {colour} against Maia {rating}");
+        zrox::log!("larp_chess: game started, player {colour} against Maia {rating}{}{}", if seated { ", opponent sitting" } else { "" }, if player_sits { ", player sitting" } else { "" });
     } else {
         zrox::log!("larp_chess: game started, player {colour} against the built-in opponent, level {level}");
     }
     Ok(Phase::Playing(play))
 }
 
-/// Lets the pedestrian go back to its own business.
-fn release(g: &Game<'_>, s: &State, handle: ScriptHandle) {
+/// The pedestrian who takes the result badly acts on it: it goes for the player, or walks off.
+fn part(g: &Game<'_>, s: &State, play: &mut Play) {
+    let Some((_, how)) = play.parting.take() else { return };
+    play.gone = true;
+    let Some(ped) = g.ped_from_handle(play.ped).filter(|p| p.is_alive()) else { return };
+    // No friend of the player's any more, in either case.
+    restore_group(s, &ped);
+    let done = match how {
+        Parting::Attack => {
+            notes::say(g, t().sore_loser, notes::reading_ms(t().sore_loser));
+            g.player().and_then(|me| {
+                ped.clear_tasks()?;
+                ped.fight(&me).map(|_| ())
+            })
+        }
+        Parting::WalkOff => ped.clear_tasks().and_then(|()| ped.wander().map(|_| ())),
+    };
+    match done {
+        Ok(()) => zrox::log!("larp_chess: the opponent takes it badly: {how:?}"),
+        Err(e) => zrox::log!("larp_chess: the opponent takes it badly ({how:?}), but couldn't act on it: {e:?}"),
+    }
+}
+
+/// Lets the pedestrian go back to its own business. One that `stays` (it sits, and was given no
+/// task) is already at it.
+fn release(g: &Game<'_>, s: &State, handle: ScriptHandle, stays: bool) {
     let Some(ped) = g.ped_from_handle(handle).filter(|p| p.is_alive()) else { return };
     restore_group(s, &ped);
+    if stays {
+        return;
+    }
     if let Err(e) = ped.wander() {
         zrox::log!("larp_chess: the pedestrian couldn't be sent on its way: {e:?}");
     }
@@ -580,28 +837,57 @@ fn playing(g: &Game<'_>, s: &mut State, mut play: Box<Play>, now: u64, frame: &i
         Ok(Some(stop)) => stop,
         Err(e) => {
             zrox::log!("larp_chess: game called off: {e:?}");
-            Stop::CalledOff("LarpChess : partie interrompue (voir zrox.log).")
+            Stop::CalledOff(t().broken)
         }
     };
     gamepad::block(false);
+    // The character is the player's again.
+    if let Some(turn) = play.turn.take() {
+        turn.cancel(g);
+    }
     // Maia is not needed any more: it stops here.
     play.engine = None;
-    let _ = g.clear_help_text();
+    notes::clear(g);
     match stop {
         Stop::CalledOff(why) => {
             zrox::log!("larp_chess: game called off: {why}");
             play.screen.hide(g);
-            let _ = g.notify(why);
-            release(g, s, play.ped);
+            notes::say(g, why, notes::reading_ms(why));
+            release(g, s, play.ped, play.seated);
+            Phase::Cooldown { until: now + COOLDOWN_MS }
+        }
+        Stop::Scared(why) => {
+            zrox::log!("larp_chess: game called off: {why}");
+            play.screen.hide(g);
+            notes::say(g, why, notes::reading_ms(why));
+            if let (Some(ped), Ok(me)) = (g.ped_from_handle(play.ped).filter(|p| p.is_alive()), g.player()) {
+                restore_group(s, &ped);
+                let _ = ped.clear_tasks();
+                if let Err(e) = ped.flee_from(&me.entity()) {
+                    zrox::log!("larp_chess: the pedestrian couldn't be made to flee: {e:?}");
+                }
+            }
             Phase::Cooldown { until: now + COOLDOWN_MS }
         }
         Stop::Ended(ending) => {
-            let (title, text, line) = result_words(ending);
-            zrox::log!("larp_chess: game over: {ending:?}");
+            let (title, text, line) = (t().result)(ending);
+            // How this pedestrian takes it is its own, and the same every time.
+            let temper = roll(play.ped_address, 0x0BAD_105E);
+            let (line, parting) = match ending {
+                Ending::PlayerWon(_) if temper < FURIOUS_PERCENT && s.cfg.sore_losers => (t().furious, Some(Parting::Attack)),
+                Ending::PlayerWon(_) if temper < SORE_PERCENT => (t().sulking, Some(Parting::WalkOff)),
+                Ending::PlayerLost(_) if temper < GLOATING_PERCENT => (t().gloating, None),
+                _ => (line, None),
+            };
+            play.parting = parting.map(|how| (now + PARTING_AFTER_MS, how));
+            zrox::log!("larp_chess: game over: {ending:?} (the opponent's temper {temper}: {parting:?})");
             // The last position, without the cursor.
             let _ = play.screen.show(g, &s.assets, &play.m);
             let _ = g.big_message(title, text, 5.0);
-            let _ = g.notify(&format!("{title} : {text}. Le passant : {line}"));
+            // What happened, then what the pedestrian has to say about it.
+            let said = notes::spoken(g, s.cfg.subtitles, line, RESULT_MS, "");
+            let both = if said.is_empty() { format!("{title}: {text}.") } else { format!("{title}: {text}. {said}") };
+            notes::say(g, &both, RESULT_MS.max(notes::reading_ms(&both)));
             Phase::Finished { play, until: now + RESULT_MS }
         }
     }
@@ -611,20 +897,25 @@ fn playing(g: &Game<'_>, s: &mut State, mut play: Box<Play>, now: u64, frame: &i
 fn step(g: &Game<'_>, s: &State, play: &mut Play, now: u64, frame: &input::Frame) -> Result<Option<Stop>> {
     let me = g.player()?;
     let Some(ped) = g.ped_from_handle(play.ped).filter(|p| p.is_alive()) else {
-        return Ok(Some(Stop::CalledOff("Ton adversaire n'est plus là : partie interrompue.")));
+        return Ok(Some(Stop::CalledOff(t().gone)));
     };
     if ped.death_state()?.is_dead() {
-        return Ok(Some(Stop::CalledOff("Ton adversaire est mort : partie interrompue.")));
+        return Ok(Some(Stop::CalledOff(t().dead)));
     }
     // Either player hurt: this is no time for chess.
     let (ped_health, my_health) = (ped.health()?, me.health()?);
     if ped_health < play.ped_health {
-        return Ok(Some(Stop::CalledOff("Ton adversaire est attaqué : partie interrompue.")));
+        return Ok(Some(Stop::CalledOff(t().opponent_hurt)));
     }
     if my_health < play.my_health {
-        return Ok(Some(Stop::CalledOff("Tu es attaqué : partie interrompue.")));
+        return Ok(Some(Stop::CalledOff(t().you_hurt)));
     }
     (play.ped_health, play.my_health) = (ped_health, my_health);
+    // A weapon in the player's hand (the controller can't draw one during a game, the keyboard
+    // can): nobody plays chess at gunpoint.
+    if me.is_armed().unwrap_or(false) {
+        return Ok(Some(Stop::Scared(t().weapon)));
+    }
     if let Some(stop) = keep_opponent(g, play, &ped, &me, now)? {
         return Ok(Some(stop));
     }
@@ -633,7 +924,7 @@ fn step(g: &Game<'_>, s: &State, play: &mut Play, now: u64, frame: &input::Frame
     gamepad::block(true);
     if !frame.hooked && !play.warned_unblocked {
         play.warned_unblocked = true;
-        let _ = g.notify("LarpChess : la manette n'a pas pu être réservée à l'échiquier, ton personnage bouge aussi.");
+        notes::then(g, t().pad_free, notes::reading_ms(t().pad_free));
     }
 
     // The game's own time: it stands still in the pause menu, and so do the clocks.
@@ -671,6 +962,19 @@ fn step(g: &Game<'_>, s: &State, play: &mut Play, now: u64, frame: &input::Frame
     Ok(None)
 }
 
+/// A place to stand by the player, on the side `from` is: ground a pedestrian can walk to, which
+/// a seat it left, or a spot a walk back to never started for, may not be.
+fn by_player(me: &Ped<'_>, from: Vec3) -> Option<Vec3> {
+    let mine = me.position().ok()?;
+    let level = Vec3::new(from.x, from.y, mine.z);
+    let away = mine.distance(level);
+    if away < 0.1 {
+        return Some(Vec3::new(mine.x + STAND_BY_M, mine.y, mine.z));
+    }
+    let share = STAND_BY_M / away;
+    Some(Vec3::new(mine.x + (from.x - mine.x) * share, mine.y + (from.y - mine.y) * share, mine.z))
+}
+
 /// Keeps the opponent at the board. The game's pedestrians lose patience with someone standing in
 /// front of them (they grumble, then walk off); a script task alone doesn't stop that. So the
 /// opponent is watched: when its task is pushed aside by a reaction, or it leaves its spot, what
@@ -680,19 +984,39 @@ fn keep_opponent(g: &Game<'_>, play: &mut Play, ped: &Ped<'_>, me: &Ped<'_>, now
     let at = ped.position()?;
     let off_spot = at.distance(play.spot);
     let speed = ped.speed().unwrap_or(0.0);
-    let status = play.hold.status(g);
+    if play.seated {
+        // Left alone as long as it sits. Once up (the game's own doing: it had enough of the
+        // bench), it is an opponent like any other, kept where it now stands.
+        if speed > FLEE_SPEED {
+            return Ok(Some(Stop::CalledOff(t().fled)));
+        }
+        if off_spot > GOT_UP_M {
+            zrox::log!("larp_chess: the sitting opponent got up ({off_spot:.1} m from its seat, {speed:.1} m/s)");
+            play.seated = false;
+            play.spot = at;
+            play.spot_is_seat = true;
+            let hold = ped.face(&me.entity(), None)?;
+            play.hold = Some(hold);
+            play.hold_at = now + HOLD_EVERY_MS;
+            play.hold_status = hold.status(g);
+        }
+        return Ok(None);
+    }
+    let status = play.hold.map_or(TaskStatus::Done, |task| task.status(g));
     if status != play.hold_status {
         zrox::log!("larp_chess: opponent's task {:?} -> {status:?} ({off_spot:.1} m off its spot, {speed:.1} m/s, returning={})", play.hold_status, play.returning);
         play.hold_status = status;
     }
 
     if speed > FLEE_SPEED {
-        return Ok(Some(Stop::CalledOff("Ton adversaire s'enfuit : partie interrompue.")));
+        return Ok(Some(Stop::CalledOff(t().fled)));
     }
-    if off_spot > BACK_M {
+    // Away means further than it is ever left standing: a step or two from its spot (it shuffles
+    // while it turns to the player) is where it plays from, however long it stays there.
+    if off_spot > DRIFT_M {
         let since = *play.away_since.get_or_insert(now);
         if off_spot > LEAVE_M || now.saturating_sub(since) > AWAY_MAX_MS {
-            return Ok(Some(Stop::CalledOff("Ton adversaire est parti : partie interrompue.")));
+            return Ok(Some(Stop::CalledOff(t().left)));
         }
     } else {
         play.away_since = None;
@@ -710,21 +1034,33 @@ fn keep_opponent(g: &Game<'_>, play: &mut Play, ped: &Ped<'_>, me: &Ped<'_>, now
             play.spot = at;
             play.away_since = None;
             play.returning = false;
-            play.hold = ped.face(&me.entity(), None)?;
+            play.hold = Some(ped.face(&me.entity(), None)?);
             play.hold_at = now + HOLD_EVERY_MS;
             zrox::log!("larp_chess: opponent back at its spot");
-        } else if may_act && !status.is_active() {
-            // The walk back ended short of the spot, or was pushed aside: once more.
+        } else if may_act && (!status.is_active() || (status == TaskStatus::Waiting && now >= play.calm_at + WALK_BACK_PATIENCE_MS)) {
+            // The walk back ended short of the spot, was pushed aside, or was never started (the
+            // pedestrian goes on walking away, the task left waiting): once more.
+            // This time to the player's side, in case its spot is what can't be walked to.
             act(play, "still away");
+            if let Some(place) = by_player(me, play.spot) {
+                play.spot = place;
+                play.spot_is_seat = false;
+            }
             ped.clear_tasks()?;
-            play.hold = ped.go_to(play.spot, Gait::Walk)?;
+            play.hold = Some(ped.go_to(play.spot, Gait::Walk)?);
         }
     } else if off_spot > DRIFT_M {
         if may_act {
             act(play, "is leaving");
-            say(g, "Ton adversaire s'impatiente… il revient.", 2500);
+            notes::say(g, t().restless, 2500);
+            if play.spot_is_seat {
+                if let Some(place) = by_player(me, play.spot) {
+                    play.spot = place;
+                    play.spot_is_seat = false;
+                }
+            }
             ped.clear_tasks()?;
-            play.hold = ped.go_to(play.spot, Gait::Walk)?;
+            play.hold = Some(ped.go_to(play.spot, Gait::Walk)?);
             play.returning = true;
         }
     } else if status == TaskStatus::Paused {
@@ -732,15 +1068,15 @@ fn keep_opponent(g: &Game<'_>, play: &mut Play, ped: &Ped<'_>, me: &Ped<'_>, now
         if may_act {
             act(play, "is distracted");
             ped.clear_tasks()?;
-            play.hold = ped.face(&me.entity(), None)?;
+            play.hold = Some(ped.face(&me.entity(), None)?);
             play.hold_at = now + HOLD_EVERY_MS;
         }
     } else if !status.is_active() || now >= play.hold_at {
         // The task ran out (the game ends an endless one after a while), or just to be sure.
-        play.hold = ped.face(&me.entity(), None)?;
+        play.hold = Some(ped.face(&me.entity(), None)?);
         play.hold_at = now + HOLD_EVERY_MS;
     }
-    play.hold_status = play.hold.status(g);
+    play.hold_status = play.hold.map_or(TaskStatus::Done, |task| task.status(g));
     Ok(None)
 }
 
@@ -752,10 +1088,18 @@ fn ask_maia(s: &State, play: &mut Play, now: u64) {
         let draw = mix(play.m.moves().len(), now) >> 16;
         match engine.choose(play.m.moves(), play.m.position(), now, draw) {
             Ok(Some(choice)) => {
-                play.m.supply(choice.m);
+                // A lot behind and seeing nothing for it, turn after turn, it gives the game up.
+                let behind = -ahead(play.m.position());
+                let gives_up = play.nerve.is_some_and(|nerve| play.despair.look(play.m.position(), choice.outlook, nerve));
+                if gives_up {
+                    play.m.give_up();
+                    zrox::log!("larp_chess: the opponent gives up ({behind} behind on the board, outlook {:?})", choice.outlook);
+                } else {
+                    play.m.supply(choice.m);
+                }
                 if s.cfg.debug {
                     let which = if choice.first { "the move people play most" } else { "not the move people play most" };
-                    zrox::log!("larp_chess debug: Maia chose {which} ({}.{:02} %)", choice.share / 100, choice.share % 100);
+                    zrox::log!("larp_chess debug: Maia chose {which} ({}.{:02} %); {behind} behind on the board, outlook {:?}", choice.share / 100, choice.share % 100, choice.outlook);
                 }
                 Ok(())
             }
@@ -779,7 +1123,11 @@ fn ask_maia(s: &State, play: &mut Play, now: u64) {
 
 /// Tells the player what just happened; returns the game's end if that is what happened.
 fn tell(g: &Game<'_>, play: &Play, event: Event) -> Option<Ending> {
-    let say = |text: &str, ms: u32| say(g, text, ms);
+    // Whose turn it is is only a remark: it doesn't cut short what the player is reading (how to
+    // play, at the start of a game). A check or a question does.
+    let say = |text: &str, ms: u64| notes::say(g, text, ms);
+    let brief = |text: &str, ms: u64| notes::brief(g, text, ms);
+    let t = t();
     match event {
         Event::PlayerMoved { check, .. } | Event::OpponentMoved { check, .. } => {
             let by_player = matches!(event, Event::PlayerMoved { .. });
@@ -789,42 +1137,20 @@ fn tell(g: &Game<'_>, play: &Play, event: Event) -> Option<Ending> {
                 zrox::log!("larp_chess: {} plays {}", if by_player { "player" } else { "opponent" }, core::str::from_utf8(&uci[..n]).unwrap_or("?"));
             }
             match (by_player, check) {
-                (true, true) => say("Échec au roi adverse !", 2500),
-                (true, false) => say("Ton adversaire réfléchit…", 2000),
-                (false, true) => say("Échec ! Ton roi est attaqué. À toi de jouer.", 3500),
-                (false, false) => say("À toi de jouer.", 2000),
+                (true, true) => say(t.check_given, 2500),
+                (true, false) => brief(t.thinking, 2000),
+                (false, true) => say(t.check_received, 3500),
+                (false, false) => brief(t.your_move, 2000),
             }
         }
-        Event::NotYourTurn => say("Ton adversaire réfléchit…", 1500),
-        Event::CannotDoThat => say("Coup impossible ici.", 1200),
-        Event::ResignAsked => say("Abandonner la partie ? Appuie encore sur Y pour confirmer.", 4000),
+        Event::NotYourTurn => brief(t.thinking, 1500),
+        Event::CannotDoThat => brief(t.cannot, 1500),
+        Event::ResignAsked => say(t.resign_ask, 4000),
+        Event::PromotionAsked => say(t.promotion_ask, notes::reading_ms(t.promotion_ask)),
         Event::Ended(ending) => return Some(ending),
         Event::Cursor | Event::PickedUp | Event::PutBack => {}
     }
     None
-}
-
-/// The banner's title and text for a result, and what the pedestrian says.
-fn result_words(ending: Ending) -> (&'static str, &'static str, &'static str) {
-    match ending {
-        Ending::PlayerWon(Reason::Checkmate) => ("Échec et mat", "Tu as gagné la partie", "« Bien joué, je ne l'avais pas vu venir. »"),
-        Ending::PlayerWon(Reason::Time) => ("Victoire au temps", "Ton adversaire n'a plus de temps", "« J'ai trop réfléchi… bien joué. »"),
-        Ending::PlayerWon(_) => ("Victoire", "Tu as gagné la partie", "« Bien joué. »"),
-        Ending::PlayerLost(Reason::Checkmate) => ("Échec et mat", "Tu as perdu la partie", "« Merci pour la partie ! »"),
-        Ending::PlayerLost(Reason::Time) => ("Temps écoulé", "Tu as perdu au temps", "« La pendule ne pardonne pas. »"),
-        Ending::PlayerLost(_) => ("Abandon", "Tu as abandonné la partie", "« Une autre fois, peut-être. »"),
-        Ending::Draw(Reason::Stalemate) => ("Partie nulle", "Pat : plus aucun coup possible", "« Personne ne gagne aujourd'hui. »"),
-        Ending::Draw(Reason::Repetition) => ("Partie nulle", "Même position répétée trois fois", "« On tourne en rond. »"),
-        Ending::Draw(Reason::FiftyMoves) => ("Partie nulle", "Règle des cinquante coups", "« Personne ne gagne aujourd'hui. »"),
-        Ending::Draw(_) => ("Partie nulle", "Plus assez de pièces pour mater", "« Personne ne gagne aujourd'hui. »"),
-    }
-}
-
-/// Shows `text` in the box at the top left for `ms`, in place of whatever is there or waiting
-/// (the game shows help texts one after the other otherwise).
-fn say(g: &Game<'_>, text: &str, ms: u32) {
-    let _ = g.clear_help_text();
-    let _ = g.help_text(text, ms);
 }
 
 /// A number from 0 to 99 that differs from one pedestrian and one moment to the next.

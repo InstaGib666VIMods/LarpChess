@@ -7,7 +7,7 @@
 use alloc::vec::Vec;
 
 use crate::ai;
-use crate::chess::{file_of, is_white, kind, rank_of, Move, Outcome, Position, EMPTY, KING, QUEEN};
+use crate::chess::{file_of, is_white, kind, rank_of, Move, Outcome, Position, BISHOP, EMPTY, KING, KNIGHT, QUEEN, ROOK};
 
 /// What the player can press.
 #[derive(Clone, Copy, Debug, PartialEq, Eq)]
@@ -22,6 +22,36 @@ pub enum Button {
     Cancel,
     /// Asks to resign; a second press within [`RESIGN_CONFIRM_MS`] does it.
     Resign,
+}
+
+/// What a pawn reaching the last rank can become, in the order the player is offered them.
+pub const PROMOTIONS: [u8; 4] = [QUEEN, KNIGHT, ROOK, BISHOP];
+
+/// The player's pawn is about to reach the last rank, and the player is choosing what it becomes.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub struct Promoting {
+    pub from: u8,
+    pub to: u8,
+    /// Which of [`PROMOTIONS`] is chosen for now.
+    pub choice: usize,
+}
+
+impl Promoting {
+    /// The piece kind chosen for now.
+    pub fn piece(self) -> u8 {
+        PROMOTIONS[self.choice % PROMOTIONS.len()]
+    }
+
+    /// The square the `n`th choice is shown on: the pawn's last square, then the squares behind
+    /// it on its file.
+    pub fn square(self, n: usize) -> u8 {
+        let n = n.min(PROMOTIONS.len() - 1) as u8;
+        if self.to >= 56 {
+            self.to - 8 * n
+        } else {
+            self.to + 8 * n
+        }
+    }
 }
 
 /// A second press of [`Button::Resign`] within this time resigns.
@@ -69,6 +99,9 @@ pub enum Event {
     CannotDoThat,
     /// Confirm was pressed while the opponent thinks.
     NotYourTurn,
+    /// The player's pawn reaches the last rank: the player chooses what it becomes
+    /// ([`Match::promoting`]).
+    PromotionAsked,
     /// Resign was pressed once: again to confirm.
     ResignAsked,
     Ended(Ending),
@@ -79,6 +112,7 @@ pub struct Match {
     player_white: bool,
     cursor: u8,
     selected: Option<u8>,
+    promoting: Option<Promoting>,
     last_move: Option<Move>,
     /// What is left on the clocks (ms): the player's, then the opponent's.
     clocks: [u64; 2],
@@ -93,6 +127,8 @@ pub struct Match {
     /// The opponent's moves come from outside ([`Match::supply`]), and the one waiting to be played.
     engine: bool,
     supplied: Option<Move>,
+    /// The opponent gives the game up instead of playing its next move ([`Match::give_up`]).
+    giving_up: bool,
     /// When the opponent, whose turn it is, will move.
     reply_at: Option<u64>,
     last_tick: Option<u64>,
@@ -110,6 +146,7 @@ impl Match {
             // The king's pawn: where most games start.
             cursor: if player_white { 12 } else { 52 },
             selected: None,
+            promoting: None,
             last_move: None,
             clocks: [base_ms, base_ms],
             increment_ms,
@@ -119,6 +156,7 @@ impl Match {
             moves: Vec::new(),
             engine: false,
             supplied: None,
+            giving_up: false,
             reply_at: None,
             last_tick: None,
             resign_until: 0,
@@ -140,6 +178,12 @@ impl Match {
 
     pub fn selected(&self) -> Option<u8> {
         self.selected
+    }
+
+    /// The choice the player is making for a pawn reaching the last rank, if one is being made.
+    /// Meanwhile the directions change the choice, Confirm plays it and Cancel takes it back.
+    pub fn promoting(&self) -> Option<Promoting> {
+        self.promoting
     }
 
     pub fn last_move(&self) -> Option<Move> {
@@ -165,6 +209,7 @@ impl Match {
         self.engine = on;
         if !on {
             self.supplied = None;
+            self.giving_up = false;
         }
     }
 
@@ -174,7 +219,7 @@ impl Match {
 
     /// The opponent is to move and an engine's move is wanted for it.
     pub fn awaiting(&self) -> bool {
-        self.engine && self.ending.is_none() && !self.players_turn() && self.supplied.is_none()
+        self.engine && self.ending.is_none() && !self.players_turn() && self.supplied.is_none() && !self.giving_up
     }
 
     /// The engine's move for the opponent; it is played when the opponent has thought long
@@ -184,6 +229,16 @@ impl Match {
             return false;
         }
         self.supplied = Some(m);
+        true
+    }
+
+    /// The opponent gives the game up: when it has thought long enough, instead of a move.
+    /// `false`: no move of its was wanted.
+    pub fn give_up(&mut self) -> bool {
+        if !self.awaiting() {
+            return false;
+        }
+        self.giving_up = true;
         true
     }
 
@@ -231,6 +286,26 @@ impl Match {
         if self.ending.is_some() {
             return None;
         }
+        if let Some(mut promoting) = self.promoting {
+            match button {
+                // The choices are one under the other; left and right go through them too.
+                Button::Up | Button::Left => promoting.choice = (promoting.choice + PROMOTIONS.len() - 1) % PROMOTIONS.len(),
+                Button::Down | Button::Right => promoting.choice = (promoting.choice + 1) % PROMOTIONS.len(),
+                Button::Cancel => {
+                    // Back to the picked-up pawn.
+                    self.promoting = None;
+                    return Some(Event::Cursor);
+                }
+                Button::Confirm => {
+                    self.promoting = None;
+                    let m = Move { from: promoting.from, to: promoting.to, promotion: promoting.piece() };
+                    return Some(self.move_for_player(m));
+                }
+                Button::Resign => return Some(self.resign(now)),
+            }
+            self.promoting = Some(promoting);
+            return Some(Event::Cursor);
+        }
         match button {
             Button::Up | Button::Down | Button::Left | Button::Right => {
                 // Seen from the player's side: with black, "up" is towards the first rank.
@@ -252,16 +327,31 @@ impl Match {
                 Some(Event::Cursor)
             }
             Button::Cancel => self.selected.take().map(|_| Event::PutBack),
-            Button::Resign => {
-                if now < self.resign_until {
-                    Some(self.end(Ending::PlayerLost(Reason::Resignation)))
-                } else {
-                    self.resign_until = now + RESIGN_CONFIRM_MS;
-                    Some(Event::ResignAsked)
-                }
-            }
+            Button::Resign => Some(self.resign(now)),
             Button::Confirm => Some(self.confirm()),
         }
+    }
+
+    fn resign(&mut self, now: u64) -> Event {
+        if now < self.resign_until {
+            self.end(Ending::PlayerLost(Reason::Resignation))
+        } else {
+            self.resign_until = now + RESIGN_CONFIRM_MS;
+            Event::ResignAsked
+        }
+    }
+
+    /// Plays the player's move `m`, if it is one the player has.
+    fn move_for_player(&mut self, m: Move) -> Event {
+        if !self.players_turn() || !self.position.legal_moves().as_slice().contains(&m) {
+            return Event::CannotDoThat;
+        }
+        let capture = self.position.is_capture(m);
+        self.selected = None;
+        if let Some(ended) = self.play(m, true) {
+            return ended;
+        }
+        Event::PlayerMoved { capture, check: self.position.in_check() }
     }
 
     fn confirm(&mut self) -> Event {
@@ -275,14 +365,13 @@ impl Match {
                 self.selected = None;
                 return Event::PutBack;
             }
-            // A pawn reaching the last rank becomes a queen.
             if let Some(m) = self.targets().into_iter().find(|m| m.to == self.cursor) {
-                let capture = self.position.is_capture(m);
-                self.selected = None;
-                if let Some(ended) = self.play(m, true) {
-                    return ended;
+                if m.promotion != 0 {
+                    // A pawn reaching the last rank: the player says what it becomes first.
+                    self.promoting = Some(Promoting { from: m.from, to: m.to, choice: 0 });
+                    return Event::PromotionAsked;
                 }
-                return Event::PlayerMoved { capture, check: self.position.in_check() };
+                return self.move_for_player(m);
             }
             if !own {
                 return Event::CannotDoThat;
@@ -321,6 +410,7 @@ impl Match {
     fn end(&mut self, ending: Ending) -> Event {
         self.ending = Some(ending);
         self.selected = None;
+        self.promoting = None;
         self.reply_at = None;
         Event::Ended(ending)
     }
@@ -349,6 +439,9 @@ impl Match {
         };
         if now < at {
             return None;
+        }
+        if self.giving_up {
+            return Some(self.end(Ending::PlayerWon(Reason::Resignation)));
         }
         let m = match self.supplied.take() {
             Some(m) => m,
@@ -475,6 +568,74 @@ mod tests {
         assert_eq!(m.tick(now + 500), None);
     }
 
+    /// A game where the player, white, has a pawn on a7 about to promote, with b8 to take.
+    fn about_to_promote() -> Match {
+        let mut m = Match::new(true, 5, 7, TEN_MINUTES, 1000);
+        m.position = Position::from_fen("1n2k3/P7/8/8/8/8/8/4K3 w - - 0 1").unwrap();
+        m.history = alloc::vec![m.position.key()];
+        m
+    }
+
+    #[test]
+    fn the_player_chooses_what_a_pawn_becomes() {
+        let mut m = about_to_promote();
+        assert_eq!(go(&mut m, 48, 0), Event::PickedUp);
+        // One mark a square, whatever the pawn may become there.
+        let targets: Vec<u8> = m.targets().iter().map(|t| t.to).collect();
+        assert_eq!(targets.len(), 2);
+        assert!(targets.contains(&56) && targets.contains(&57));
+        assert_eq!(go(&mut m, 56, 0), Event::PromotionAsked);
+        let asked = m.promoting().unwrap();
+        assert_eq!((asked.from, asked.to, asked.piece()), (48, 56, QUEEN));
+        // Shown down the file from the last rank.
+        assert_eq!([asked.square(0), asked.square(1), asked.square(2), asked.square(3)], [56, 48, 40, 32]);
+        // Nothing is played yet, and the board's cursor stays where it is.
+        assert!(m.players_turn());
+        assert_eq!(m.press(Button::Down, 0), Some(Event::Cursor));
+        assert_eq!(m.cursor(), 56);
+        assert_eq!(m.promoting().unwrap().piece(), KNIGHT);
+        assert_eq!(m.press(Button::Up, 0), Some(Event::Cursor));
+        assert_eq!(m.press(Button::Up, 0), Some(Event::Cursor));
+        assert_eq!(m.promoting().unwrap().piece(), BISHOP);
+        assert_eq!(m.press(Button::Left, 0), Some(Event::Cursor));
+        assert_eq!(m.promoting().unwrap().piece(), ROOK);
+        assert!(matches!(m.press(Button::Confirm, 0), Some(Event::PlayerMoved { capture: false, .. })));
+        assert_eq!(m.promoting(), None);
+        assert_eq!(m.position().board[56], ROOK);
+        assert_eq!(m.last_move(), Some(Move { from: 48, to: 56, promotion: ROOK }));
+        assert!(!m.players_turn());
+    }
+
+    #[test]
+    fn a_promotion_can_be_taken_back_or_made_with_a_capture() {
+        let mut m = about_to_promote();
+        go(&mut m, 48, 0);
+        assert_eq!(go(&mut m, 56, 0), Event::PromotionAsked);
+        // Back to the picked-up pawn, which can go elsewhere.
+        assert_eq!(m.press(Button::Cancel, 0), Some(Event::Cursor));
+        assert_eq!(m.promoting(), None);
+        assert_eq!(m.selected(), Some(48));
+        assert_eq!(go(&mut m, 57, 0), Event::PromotionAsked);
+        assert_eq!(m.promoting().unwrap().to, 57);
+        // The first choice is the queen; taking the knight with it gives check along the rank.
+        assert_eq!(m.press(Button::Confirm, 0), Some(Event::PlayerMoved { capture: true, check: true }));
+        assert_eq!(m.position().board[57], QUEEN);
+    }
+
+    #[test]
+    fn black_chooses_down_its_own_file_and_can_still_resign() {
+        let mut m = Match::new(false, 5, 7, TEN_MINUTES, 1000);
+        m.position = Position::from_fen("4k3/8/8/8/8/8/p7/4K3 b - - 0 1").unwrap();
+        m.history = alloc::vec![m.position.key()];
+        go(&mut m, 8, 0);
+        assert_eq!(go(&mut m, 0, 0), Event::PromotionAsked);
+        let asked = m.promoting().unwrap();
+        assert_eq!([asked.square(0), asked.square(3)], [0, 24]);
+        assert_eq!(m.press(Button::Resign, 0), Some(Event::ResignAsked));
+        assert_eq!(m.press(Button::Resign, 100), Some(Event::Ended(Ending::PlayerLost(Reason::Resignation))));
+        assert_eq!(m.promoting(), None);
+    }
+
     #[test]
     fn resigning_takes_two_presses() {
         let mut m = Match::new(false, 5, 7, TEN_MINUTES, 1000);
@@ -510,6 +671,25 @@ mod tests {
         assert!(now >= 1000, "replied at {now}");
         assert_eq!(m.last_move(), Some(a6));
         assert_eq!(m.moves(), [Move { from: 12, to: 28, promotion: 0 }, a6]);
+    }
+
+    #[test]
+    fn an_opponent_that_gives_up_does_so_when_it_has_thought_and_the_player_wins() {
+        let mut m = Match::new(true, 5, 42, TEN_MINUTES, 1000);
+        m.set_engine(true);
+        // Not while the player is to move.
+        assert!(!m.give_up());
+        m.press(Button::Confirm, 0);
+        go(&mut m, 28, 0);
+        assert!(m.give_up());
+        // No move is wanted from the engine any more.
+        assert!(!m.awaiting());
+        assert!(!m.supply(Move { from: 48, to: 40, promotion: 0 }));
+        assert_eq!(m.tick(100), None);
+        let (now, event) = wait_for_reply(&mut m, 100);
+        assert_eq!(event, Event::Ended(Ending::PlayerWon(Reason::Resignation)));
+        assert!(now >= 1000, "gave up at {now}");
+        assert_eq!(m.moves().len(), 1);
     }
 
     #[test]
@@ -592,12 +772,14 @@ mod tests {
     }
 
     #[test]
-    fn a_pawn_on_the_last_rank_becomes_a_queen() {
+    fn a_pawn_on_the_last_rank_becomes_a_queen_on_a_second_confirm() {
         let mut m = Match::new(true, 5, 7, TEN_MINUTES, 1000);
         m.position = Position::from_fen("8/4P3/8/8/8/k7/8/4K3 w - - 0 1").unwrap();
         assert_eq!(go(&mut m, 52, 0), Event::PickedUp);
         assert_eq!(m.targets().len(), 1);
-        assert_eq!(go(&mut m, 60, 0), Event::PlayerMoved { capture: false, check: false });
+        assert_eq!(go(&mut m, 60, 0), Event::PromotionAsked);
+        // The queen is the first choice: confirming again is all it takes.
+        assert_eq!(m.press(Button::Confirm, 0), Some(Event::PlayerMoved { capture: false, check: false }));
         assert_eq!(m.position().board[60], QUEEN);
     }
 
